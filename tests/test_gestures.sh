@@ -18,6 +18,21 @@ bad()  { echo "  FAIL $1"; fail=$((fail + 1)); }
 
 json() { python3 -c "import sys,json;d=json.load(sys.stdin);print(d$1)" 2>/dev/null; }
 
+# The widget learns about a timer re-armed through `control.sh` on its next
+# poll (refreshIntervalSec). Reading a fixed `sleep 1` after `set 30` is a race
+# with that poll: the wheel then computes from the base of the previous timer
+# (25 + 10 -> 35 instead of 30 + 10 -> 40). Wait for the widget's own reported
+# timeLeft, the same way test_absolute waits for the daemon's target.
+wait_time_left() { # min_seconds
+  local i st act left
+  for i in $(seq 1 60); do
+    read -r st act left <<< "$("${IPC[@]}" status)"
+    [[ "$left" =~ ^[0-9]+$ ]] && (( left >= $1 )) && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 if ! "${IPC[@]}" status >/dev/null 2>&1; then
   echo "SKIP: no running shell (gesture tests need the live widget)"
   exit 0
@@ -70,7 +85,8 @@ got=$("${IPC[@]}" debugWheel 5 | json "['minutes']")
 [[ "$got" == "40" ]] && ok "wheel: a second quick notch adds again (35 -> 40)" || bad "wheel second notch gave '$got'"
 got=$("${IPC[@]}" debugWheel -15 | json "['minutes']")
 [[ "$got" == "25" ]] && ok "wheel: -15 -> 25" || bad "wheel -15 gave '$got'"
-"${CTL[@]}" set 30 >/dev/null 2>&1; sleep 1
+"${CTL[@]}" set 30 >/dev/null 2>&1
+wait_time_left 1790 || bad "widget did not see the re-armed 30 min timer"
 got=$("${IPC[@]}" debugWheel 10 | json "['minutes']")
 [[ "$got" == "40" ]] && ok "wheel: +10 while running -> 40" || bad "wheel running gave '$got'"
 

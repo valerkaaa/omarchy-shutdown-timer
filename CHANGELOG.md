@@ -30,6 +30,13 @@
   simulated wake, which the test's own `targetTime` rewrite had already put in
   the file; on a loaded machine it read the stale window and could fail with a
   negative delta. It now waits for the window the daemon actually opens.
+- `tests/test_gestures.sh` slept a fixed 1 s after `control.sh set 30` before
+  the "wheel while running" notch — exactly the widget's poll interval — so on
+  a loaded machine the wheel computed from the previous timer's base (35
+  instead of 40, two runs in three here). It now waits for the widget's own
+  reported `timeLeft`, the same way `test_absolute.sh` waits for the daemon's
+  target. `tests/run_all.sh` also takes a lock now: two suites at once drive
+  the same live widget and produce reds that are not defects.
 - README (all four languages): the removal section now says to run
   `control.sh uninstall` first, that `disable` keeps an armed daemon, and what
   the daemon does if the files are removed without the disarm step.

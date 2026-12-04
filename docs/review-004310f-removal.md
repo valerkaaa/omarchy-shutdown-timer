@@ -89,7 +89,13 @@ word `COUNTDOWN` after a SIGSTOP/SIGCONT wake. The test itself had already put
 so on a loaded machine it read the old window and failed with a negative delta
 (one run in three here). It now waits for the window the daemon actually opens
 (status and a target in the documented range), which is what the assertion
-always meant.
+always meant. `tests/test_gestures.sh` had the same class of race in the
+"wheel while running" check: a fixed 1 s sleep after `control.sh set 30` (the
+widget's poll interval) let the wheel read the previous timer's base — 35
+instead of 40 on two runs in three. It now waits for the widget's own
+`timeLeft`. `tests/run_all.sh` refuses to start a second concurrent suite,
+because two suites drive the same live widget and produce reds that are not
+defects.
 
 **Files:** `daemon.sh`, `control.sh`, `Service.qml` (comment only),
 `README.md`, `README.ru.md`, `README.ja.md`, `README.zh.md`, `CHANGELOG.md`,
