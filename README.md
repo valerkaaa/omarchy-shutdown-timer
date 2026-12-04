@@ -346,9 +346,11 @@ Most of it runs without a live shell, so it works over SSH.
   run*) and let the timer actually reach zero.
 - A deadline that passes while the machine is suspended opens the countdown
   window on wake instead of firing into a black screen.
-- A one-shot fires at most once: the state says `IDLE` before the action is
-  dispatched, so a shutdown or reboot that stops the daemon in the middle
-  cannot leave an expired timer for the next boot to fire again.
+- A one-shot fires at most once, and only after the consumed state is on disk:
+  `IDLE` is written first, and if that write fails the action does not run
+  (the daemon retries) — so a shutdown or reboot in the middle cannot leave an
+  expired timer for the next boot, and a full disk cannot power the machine
+  off twice.
 
 ## Files
 

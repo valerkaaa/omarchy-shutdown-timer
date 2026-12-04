@@ -321,6 +321,7 @@ notify_in()    { if [[ "$ui_lang" == "ru" ]]; then echo "через";   else ech
 # ---------- state: pure-bash read/write, atomic ----------
 
 status="IDLE"; action=""; time_left=0; target_time=0
+persist_warned_at=0
 mode=""; start_time=0; snooze_count=0; reason=""
 
 read_state() {
@@ -349,14 +350,38 @@ write_state() {
     "$status" "$action" "$time_left" "$target_time" "$mode" "$start_time" "$snooze_count" "$reason" \
     "$SCHEDULE_N" "$DND_STATE" "$$"
   [[ "$line" == "$state_line" && -f "$STATE_FILE" ]] && return 0
-  state_line="$line"
-  printf '%s\n' "$line" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+  # The cache describes what is committed, not what was attempted: if the
+  # temp write or the rename fails, a retry must write again instead of
+  # matching state_line and reporting a success that never reached the disk.
+  if printf '%s\n' "$line" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"; then
+    state_line="$line"
+    return 0
+  fi
+  return 1
 }
 
 set_state() {
   status="$1"; action="$2"; time_left="$3"; target_time="$4"
   mode="$5"; start_time="$6"; snooze_count="${7:-0}"; reason="${8:-}"
   write_state
+}
+
+# Consume the one-shot only once the state is actually on disk. If the temp
+# write or the rename fails (disk full, read-only state dir), a power action
+# must not run: the old timer would still be on disk and a restart would fire
+# it again. The caller retries on the next tick; the failure is logged once a
+# minute, not once a second.
+consume_one_shot() { # action target
+  local act="$1" target="$2"
+  if set_state "IDLE" "$act" 0 "$target" "" 0 0 ""; then
+    persist_warned_at=0
+    return 0
+  fi
+  if (( EPOCHSECONDS - persist_warned_at >= 60 )); then
+    log "NOT firing $act: could not persist the consumed state in $STATE_FILE"
+    persist_warned_at=$EPOCHSECONDS
+  fi
+  return 1
 }
 
 # ---------- history ----------
@@ -895,7 +920,9 @@ while true; do
         # stop this process inside do_action, and an expired ACTIVE left on
         # disk would fire the same timer again on the next boot — a reboot
         # loop, for reboot. At-most-once is the right trade for a power action.
-        set_state "IDLE" "$local_action" 0 "$target_time" "" 0 0 ""
+        # The helper returns non-zero if the state could not be persisted, and
+        # then the action must not run.
+        consume_one_shot "$local_action" "$target_time" || continue
         append_history "executed" "$local_action"
         log "firing $local_action"
         do_action "$local_action"
@@ -950,9 +977,10 @@ while true; do
         final_gate "$local_action" || continue
         # Same at-most-once rule as the ACTIVE branch: the state says IDLE
         # before the action runs, so a shutdown in the middle of do_action
-        # cannot leave an expired timer for the next boot to fire again.
+        # cannot leave an expired timer for the next boot to fire again. No
+        # persisted state, no power action.
         from_status="$status"
-        set_state "IDLE" "$local_action" 0 "$target_time" "" 0 0 ""
+        consume_one_shot "$local_action" "$target_time" || continue
         append_history "executed" "$local_action"
         log "firing $local_action (from $from_status)"
         do_action "$local_action"

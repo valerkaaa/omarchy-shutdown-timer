@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.0.8 — no state on disk, no power action
+
+- `write_state` updated its cache (`state_line`) before the temp write and the
+  rename, and returned the status of the last command while callers ignored it.
+  Two consequences: a failed write still dispatched the power action, leaving
+  the old timer on disk for the next boot to fire; and a retry then matched the
+  stale cache and reported success without writing anything. The cache is now
+  updated only after a committed rename, `write_state` returns non-zero on
+  failure, and both firing branches go through `consume_one_shot`: the action
+  runs only once the consumed state is on disk, otherwise the daemon logs once
+  a minute and retries on the next tick.
+- `tests/test_persist_failure.sh` makes the state directory read-only just
+  before the deadline, then writable again. On `2c02d97` it fails 5 checks —
+  the action fires while the state cannot be persisted, the state is left
+  `COUNTDOWN`, and a restart fires 4 times; on 3.0.8 no action until the write
+  commits, then exactly one, `IDLE` on disk, no second fire (9 checks).
+
 ## 3.0.7 — a one-shot fires once
 
 - A power action was dispatched before the state recorded that the timer was
