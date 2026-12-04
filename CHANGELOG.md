@@ -1,5 +1,37 @@
 # Changelog
 
+## 3.0.6 — an updated build, and a disabled widget
+
+- `omarchy plugin update` changes the files in place, but the running daemon
+  kept executing the build it was started from: an upgrade from the previously
+  listed version could leave an armed timer guarded by code that predates the
+  removal check. The daemon now writes a build fingerprint and `control.sh
+  ensure` replaces a daemon whose fingerprint does not match the file on disk,
+  or whose fingerprint is missing (anything older than 3.0.6). The timer
+  survives: the new process restores the state.
+- `omarchy plugin disable` removed the widget and the overlay but could not
+  stop the daemon, which then fired with nothing on screen to cancel from. A
+  daemon launched by the widget now carries `SHUTDOWN_TIMER_UI=1` and refuses
+  to fire once its plugin id is no longer referenced in `shell.json` — the same
+  fact the shell uses to decide "enabled". It disarms, closes the overlay and
+  exits; the last-moment gate checks it too. A daemon started from a terminal
+  has no widget whose disappearance could be observed and keeps working as a
+  headless timer.
+- A widget that finds a terminal-started daemon takes it over (restarts it in
+  UI mode), and a restart never downgrades UI checks back to CLI mode.
+- The wheel kept its accumulated value for only 1.5 s: a third notch after that
+  window recomputed from the daemon's polled (stale) `timeLeft`, so 40 -> -15
+  gave 20 instead of 25. The freshness test now accepts either proof that the
+  value is still ours — the daemon's target matches the one the wheel set, or
+  the notch is younger than one poll — instead of requiring the time window.
+  A slow third notch keeps the value, and a fast second notch still adds up.
+- `tests/test_update_disable.sh` covers all of it: an in-place build change
+  replaces the daemon and keeps the armed timer; removing the id from
+  `shell.json` disarms and stops a widget daemon without firing; a CLI timer
+  with the plugin not referenced still fires; the handover works (18 checks).
+- README (all four languages): `disable` now disarms, and `update` replaces the
+  running daemon with the installed build.
+
 ## 3.0.5 — removal takes the daemon with it
 
 - `omarchy plugin remove` deletes the plugin directory and has no hook into the

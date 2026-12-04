@@ -160,8 +160,12 @@ omarchy plugin remove honor.shutdown-timer   # 卸载（文件 + 状态栏条目
 都检查自己的目录，插件一旦消失就取消计时并退出，而不是关机。运行中的计时 1 秒内
 被发现，空闲的守护进程 1 分钟内发现。
 
-`omarchy plugin disable` 会保留守护进程和已经启动的计时，但控件和倒计时界面都没了
-—— 有计时的话先解除。
+`omarchy plugin disable` 不会留下还在跑的计时：由控件启动的守护进程会看到插件
+已不在 `shell.json` 里，取消计时并退出。从终端启动的守护进程
+（`control.sh set …`）是无界面计时器 —— 没有会消失的控件，所以继续工作。
+
+`omarchy plugin update` 会用刚安装的构建替换正在运行的守护进程，因此上面的检查
+永远属于磁盘上的代码；已经启动的计时会跨过替换继续存在。
 
 删除后 `~/.local/state/omarchy/plugins/shutdown-timer/` 里的运行状态是故意留下的，
 重装后历史还在。要彻底重置就手动删掉它。

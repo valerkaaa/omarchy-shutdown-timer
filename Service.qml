@@ -183,9 +183,13 @@ Item {
   }
 
   // ---------- daemon lifecycle ----------
+  // SHUTDOWN_TIMER_UI marks a daemon that belongs to this widget: it refuses to
+  // fire once the plugin is no longer enabled in the shell (the widget and the
+  // overlay are gone, so a fire would be invisible). A daemon started from a
+  // terminal is a headless timer and keeps working without the widget.
   function ensureDaemon() {
     if (controlPath === "") return
-    ensureProc.command = ["bash", controlPath, "ensure"]
+    ensureProc.command = ["env", "SHUTDOWN_TIMER_UI=1", "bash", controlPath, "ensure"]
     ensureProc.running = true
   }
 
@@ -206,7 +210,7 @@ Item {
 
   function sendCommand(cmd) {
     if (controlPath === "") return
-    cmdProc.command = ["bash", controlPath, "send", cmd]
+    cmdProc.command = ["env", "SHUTDOWN_TIMER_UI=1", "bash", controlPath, "send", cmd]
     cmdProc.running = true
   }
 

@@ -100,10 +100,12 @@ Item {
 
   // Both actions run control.sh, with a direct write as the fallback: an
   // overlay that closes on a cancel which never reached the daemon is the
-  // worst outcome, because the machine powers off anyway.
+  // worst outcome, because the machine powers off anyway. SHUTDOWN_TIMER_UI
+  // marks a daemon started here as widget-managed, so it disarms if the plugin
+  // is disabled instead of firing with no overlay to cancel from.
   function send(command) {
     actionProc.command = ["bash", "-c",
-      "bash '" + controlPath + "' send '" + command + "' 2>/dev/null || " +
+      "SHUTDOWN_TIMER_UI=1 bash '" + controlPath + "' send '" + command + "' 2>/dev/null || " +
       "{ mkdir -p '" + stateDir + "' && echo '" + command + "' > '" + stateDir + "/control'; }"]
     actionProc.running = true
   }

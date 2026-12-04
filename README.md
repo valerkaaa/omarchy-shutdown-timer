@@ -176,8 +176,15 @@ it checks its own directory on every pass and, once the plugin is gone,
 cancels the timer and exits instead of powering the machine off. An armed
 timer is noticed within a second, an idle daemon within a minute.
 
-`omarchy plugin disable` keeps the daemon and an armed timer running, but the
-widget and the countdown overlay are gone — disarm first if a timer is set.
+`omarchy plugin disable` does not leave a live timer behind: the daemon started
+by the widget notices that the plugin is no longer referenced in `shell.json`,
+cancels the timer and exits. A daemon started from a terminal
+(`control.sh set …`) is a headless timer — it has no widget whose disappearance
+could be observed, and keeps running.
+
+`omarchy plugin update` replaces a running daemon with the build it just
+installed, so the checks above always belong to the code that is on disk; an
+armed timer survives the replacement.
 
 Removal leaves the runtime state under
 `~/.local/state/omarchy/plugins/shutdown-timer/` on purpose, so a re-install

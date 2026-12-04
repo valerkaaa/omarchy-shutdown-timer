@@ -481,17 +481,18 @@ Panel {
   readonly property bool absTimeValid: absoluteTime.trim() === "" || /^([01]?[0-9]|2[0-3]):[0-5][0-9]$/.test(absoluteTime.trim())
   readonly property string absTimeError: timeModeAbsolute && !absTimeValid ? tr("error.badTime") : ""
 
-  // Прокрутка считает от того, что виджет выставил последним, если это было
-  // только что. timeLeft приходит из демона раз в refreshIntervalSec, поэтому
-  // два быстрых щелчка считались бы от одного и того же устаревшего остатка и
-  // второй щелчок пропадал (30 -> 35 -> 35). Окно свежести — интервал опроса
-  // плюс запас; после него база снова берётся из демона, чтобы не разойтись с
-  // ним, если таймер переставили из другого места.
+  // Прокрутка считает от того, что виджет выставил последним, пока это «наше».
+  // timeLeft приходит из демона раз в refreshIntervalSec, поэтому у быстрых
+  // щелчков цель в виджете ещё старая — их держит короткое окно (интервал
+  // опроса плюс запас). Щелчок после опроса держит совпадение цели: демон
+  // показывает ровно ту, что создал наш щелчок. Это два разных доказательства
+  // одного и того же, поэтому они соединены ИЛИ: окно само по себе теряло
+  // накопленное значение через 1.5 с (40 -> -15 давало 20 вместо 25), а одна
+  // сверка цели ломала второй быстрый щелчок (35 -> 35).
   property int wheelBase: -1
   property double wheelBaseAt: 0
   // Цель, которую создал наш же щелчок: если демон показывает другую, таймер
-  // переставили из другого места (пресет, поле, другой виджет) — и свежая база
-  // больше не наша, её надо забыть.
+  // переставили из другого места, и свежая база больше не наша.
   property double wheelTarget: 0
 
   function wheelAdjust(delta) {
@@ -500,8 +501,8 @@ Panel {
 
     var now = Date.now()
     var fresh = root.wheelBase > 0
-      && (now - root.wheelBaseAt) < (timerService.refreshIntervalSec * 1000 + 500)
-      && Math.abs(Number(timerService.targetTime) - root.wheelTarget) <= 2
+      && (Math.abs(Number(timerService.targetTime) - root.wheelTarget) <= 2
+          || (now - root.wheelBaseAt) < (timerService.refreshIntervalSec * 1000 + 500))
     var base = running
       ? (fresh ? root.wheelBase : Math.max(1, Math.round(timerService.timeLeft / 60)))
       : Math.round(customMinutes)

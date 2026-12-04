@@ -33,6 +33,8 @@ FIFO="$STATE_DIR/wake"
 PID_FILE="$STATE_DIR/daemon.pid"
 LOCK_FILE="$STATE_DIR/daemon.lock"
 LOG_FILE="$STATE_DIR/daemon.log"
+FINGERPRINT_FILE="$STATE_DIR/daemon.fingerprint"
+MODE_FILE="$STATE_DIR/daemon.mode"
 
 # The daemon is deliberately detached and survives the shell — that is what
 # makes a timer reliable across a UI restart. The same detachment means it can
@@ -45,6 +47,44 @@ PLUGIN_DIR="${BASH_SOURCE[0]%/*}"
 [[ "$PLUGIN_DIR" == "${BASH_SOURCE[0]}" ]] && PLUGIN_DIR="$PWD"
 [[ "$PLUGIN_DIR" == /* ]] || PLUGIN_DIR="$PWD/$PLUGIN_DIR"
 plugin_removed() { [[ ! -d "$PLUGIN_DIR" ]]; }
+
+# The id the shell knows this plugin by, read once from the manifest.
+PLUGIN_ID=""
+if [[ -f "$PLUGIN_DIR/manifest.json" ]]; then
+  _manifest=$(<"$PLUGIN_DIR/manifest.json")
+  [[ $_manifest =~ \"id\":\ *\"([^\"]+)\" ]] && PLUGIN_ID="${BASH_REMATCH[1]}"
+  unset _manifest
+fi
+
+# A daemon started by the widget must not fire after the plugin is disabled:
+# `omarchy plugin disable` removes the bar entry and unloads the widget and the
+# overlay, but it cannot call into the plugin (there is no hook), so the daemon
+# checks the same fact the shell uses to decide "enabled" — the plugin id is
+# referenced in shell.json. A daemon started from a terminal has no widget
+# whose disappearance could be observed; SHUTDOWN_TIMER_UI is set by the QML
+# when it launches the daemon, and only then does this check apply.
+UI_MANAGED="${SHUTDOWN_TIMER_UI:-0}"
+SHELL_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
+plugin_disabled() {
+  [[ "$UI_MANAGED" == "1" ]] || return 1
+  [[ -n "$PLUGIN_ID" && -f "$SHELL_CONFIG" ]] || return 1
+  # One read per tick, no fork: the loop's own rule is "no process per second".
+  local cfg=""
+  IFS= read -r -d '' cfg < "$SHELL_CONFIG" || true
+  [[ $cfg != *"\"$PLUGIN_ID\""* ]]
+}
+
+# The build this process is running, written next to the pid. `control.sh
+# ensure` compares it with the file on disk, so an in-place update replaces the
+# old daemon instead of leaving code that predates the update in charge of an
+# armed timer.
+build_fingerprint() { stat -Lc '%d:%i:%s:%Y' -- "$PLUGIN_DIR/daemon.sh" 2>/dev/null || true; }
+
+disarm_now() {
+  restore_fade
+  close_overlay
+  set_state "IDLE" "" 0 0 "" 0 0 ""
+}
 
 OMARCHY_BIN="${OMARCHY_PATH:-/usr/share/omarchy}"
 NOTIFY_SEND="${OMARCHY_BIN}/bin/omarchy-notification-send"
@@ -73,6 +113,8 @@ if ! flock -n 200; then
   exit 0
 fi
 echo $$ > "$PID_FILE"
+printf '%s\n' "$(build_fingerprint)" > "$FINGERPRINT_FILE"
+printf '%s\n' "$UI_MANAGED" > "$MODE_FILE"
 
 # wake channel: read end must be RDWR so opening never blocks a writer
 [[ -p "$FIFO" ]] || { rm -f "$FIFO"; mkfifo -m 600 "$FIFO"; }
@@ -654,9 +696,15 @@ final_gate() { # local_action
   drain_control
   read_state
   # The plugin's files are the last thing to check: a removal that lands while
-  # the guards above were running must not be outrun by the action either.
+  # the guards above were running must not be outrun by the action either. The
+  # same holds for a plugin disabled in the shell: its widget and overlay are
+  # gone, so a fire would be invisible.
   if plugin_removed; then
     log "plugin removed during the final checks — not firing $1"
+    return 1
+  fi
+  if plugin_disabled; then
+    log "plugin disabled during the final checks — not firing $1"
     return 1
   fi
   if [[ "$status" == "IDLE" ]]; then
@@ -680,14 +728,20 @@ reload_settings
 read_state
 log "daemon start (pid $$, status=$status)"
 
-# Started after the files were already gone (a stale launcher, a removed copy):
-# there is nothing to arm and nothing that could tell the user why a machine
-# powered off, so refuse to run. The pid file is removed by hand because the
-# cleanup trap below is not installed yet.
+# Started after the files were already gone (a stale launcher, a removed copy),
+# or after the plugin was disabled: there is nothing to arm and nothing that
+# could tell the user why a machine powered off, so refuse to run. State files
+# are removed by hand because the cleanup trap below is not installed yet.
 if plugin_removed; then
   log "plugin directory is gone ($PLUGIN_DIR) — refusing to arm anything"
   set_state "IDLE" "" 0 0 "" 0 0 ""
-  rm -f "$PID_FILE" 2>/dev/null || true
+  rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
+  exit 0
+fi
+if plugin_disabled; then
+  log "plugin $PLUGIN_ID is disabled in $SHELL_CONFIG — refusing to arm anything"
+  set_state "IDLE" "" 0 0 "" 0 0 ""
+  rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
   exit 0
 fi
 
@@ -716,7 +770,7 @@ cleanup() {
   if [[ "$status" == "IDLE" ]]; then
     set_state "IDLE" "" 0 0 "" 0 0 ""
   fi
-  rm -f "$PID_FILE"
+  rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
   log "daemon exit (state kept: $status)"
 }
 trap cleanup EXIT
@@ -740,12 +794,17 @@ while true; do
   read_state
 
   # The plugin can be removed at any moment, including between two ticks of a
-  # running timer. Once its directory is gone the only safe state is IDLE.
+  # running timer. Once its directory is gone the only safe state is IDLE; a
+  # widget-managed daemon whose plugin was disabled in the shell is in the same
+  # position — the widget and the overlay are gone, so nothing may fire unseen.
   if plugin_removed; then
     log "plugin removed while the daemon was running — disarming and exiting"
-    restore_fade
-    close_overlay
-    set_state "IDLE" "" 0 0 "" 0 0 ""
+    disarm_now
+    exit 0
+  fi
+  if plugin_disabled; then
+    log "plugin $PLUGIN_ID disabled in the shell — disarming and exiting"
+    disarm_now
     exit 0
   fi
 

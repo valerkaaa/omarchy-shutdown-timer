@@ -33,6 +33,8 @@ OVERRIDE_FILE="$STATE_DIR/action-override"
 CONTROL_FILE="$STATE_DIR/control"
 FIFO="$STATE_DIR/wake"
 PID_FILE="$STATE_DIR/daemon.pid"
+FINGERPRINT_FILE="$STATE_DIR/daemon.fingerprint"
+MODE_FILE="$STATE_DIR/daemon.mode"
 # Замок — единственная надёжная улика жизни демона (pid-файл может устареть).
 LOCK_FILE="$STATE_DIR/daemon.lock"
 SETTINGS_FILE="$STATE_DIR/settings.json"
@@ -93,22 +95,46 @@ daemon_script() { # pid
   tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -m1 'daemon\.sh$' || true
 }
 
+# Отпечаток билда, который исполняет демон, и режим, в котором он запущен.
+script_fingerprint() { stat -Lc '%d:%i:%s:%Y' -- "$SCRIPT_DIR/daemon.sh" 2>/dev/null || true; }
+daemon_mode() { cat "$MODE_FILE" 2>/dev/null || true; }
+
 ensure_daemon() {
+  local want_ui=0
+  [[ "${SHUTDOWN_TIMER_UI:-0}" == "1" ]] && want_ui=1
   if is_running; then
-    local pid script
+    local pid script restart=0
     pid=$(daemon_pid) || pid=""
     script=$(daemon_script "$pid")
-    # Демон из удалённой копии замок держит, а этот экземпляр плагина остался
-    # бы без демона навсегда. Меняем его — но только когда пропажа скрипта
-    # установлена, а не предположена: относительный путь не проверить из
-    # другого каталога, и такого демона не трогаем.
-    if [[ -z "$script" || "$script" != /* || -e "$script" ]]; then
+    if [[ -n "$script" && "$script" == /* && ! -e "$script" ]]; then
+      # Демон из удалённой копии: замок держит, этот экземпляр оставил бы без
+      # демона навсегда.
+      echo "replacing a daemon started from a removed copy (pid $pid)"
+      restart=1
+    elif [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$(script_fingerprint)" ]]; then
+      # Тот же путь, другой билд: `omarchy plugin update` меняет файлы, но не
+      # работающий процесс. Старый код не знает новых проверок и не должен
+      # оставаться у власти над взведённым таймером.
+      echo "replacing a daemon that runs a different build (pid $pid)"
+      restart=1
+    elif (( want_ui )) && [[ "$(daemon_mode)" != "1" ]]; then
+      # Демон из терминала не имеет виджета, исчезновение которого можно
+      # заметить; виджет забирает его себе, чтобы видеть `disable`.
+      echo "handing the daemon over to the widget (pid $pid)"
+      restart=1
+    fi
+    if (( ! restart )); then
       return 0
     fi
-    echo "replacing a daemon started from a removed copy (pid $pid)"
+    # Набор проверок виджета строже: обратно в CLI-режим не понижаем.
+    if (( ! want_ui )) && [[ "$(daemon_mode)" == "1" ]]; then want_ui=1; fi
     daemon_stop >/dev/null 2>&1 || true
   fi
-  nohup bash "$SCRIPT_DIR/daemon.sh" >> "$STATE_DIR/daemon.log" 2>&1 &
+  if (( want_ui )); then
+    SHUTDOWN_TIMER_UI=1 nohup bash "$SCRIPT_DIR/daemon.sh" >> "$STATE_DIR/daemon.log" 2>&1 &
+  else
+    nohup bash "$SCRIPT_DIR/daemon.sh" >> "$STATE_DIR/daemon.log" 2>&1 &
+  fi
   local i
   for i in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.2
@@ -132,7 +158,7 @@ daemon_stop() {
       kill -KILL "$pid" 2>/dev/null || true
       for i in $(seq 1 20); do proc_is_daemon "$pid" || break; sleep 0.1; done
     fi
-    rm -f "$PID_FILE" 2>/dev/null || true
+    rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
     if is_running; then
       echo "ERROR: daemon $pid is still running" >&2
       return 1
@@ -141,7 +167,7 @@ daemon_stop() {
   else
     # Устаревший номер не должен пережить демона: иначе он же станет уликой
     # против чужого процесса при следующей проверке.
-    rm -f "$PID_FILE" 2>/dev/null || true
+    rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
     echo "daemon not running"
   fi
 }

@@ -33,6 +33,22 @@ wait_time_left() { # min_seconds
   return 1
 }
 
+# The wheel's set travels through the widget's asynchronous Process. A direct
+# `control.sh set` issued before it lands is overwritten by it — the test then
+# reads the wheel's value and calls a working widget broken.
+wait_daemon_minutes() { # min_seconds max_seconds
+  local i left m s total
+  for i in $(seq 1 40); do
+    left=$("${CTL[@]}" status | awk '/Time left/ {print $3}')
+    if [[ "$left" =~ ^([0-9]+):([0-9]{2})$ ]]; then
+      total=$((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]}))
+      (( total >= $1 && total <= $2 )) && return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 if ! "${IPC[@]}" status >/dev/null 2>&1; then
   echo "SKIP: no running shell (gesture tests need the live widget)"
   exit 0
@@ -85,8 +101,14 @@ got=$("${IPC[@]}" debugWheel 5 | json "['minutes']")
 [[ "$got" == "40" ]] && ok "wheel: a second quick notch adds again (35 -> 40)" || bad "wheel second notch gave '$got'"
 got=$("${IPC[@]}" debugWheel -15 | json "['minutes']")
 [[ "$got" == "25" ]] && ok "wheel: -15 -> 25" || bad "wheel -15 gave '$got'"
+wait_daemon_minutes 1440 1500 || bad "the wheel's 25 min never reached the daemon"
 "${CTL[@]}" set 30 >/dev/null 2>&1
 wait_time_left 1790 || bad "widget did not see the re-armed 30 min timer"
+# The wheel keeps its local base for one poll after its own notch (that is what
+# makes a fast second notch add up). Give that window time to close, so this
+# notch is based on the timer the test just re-armed — the case a human hits by
+# clicking a preset and scrolling a moment later.
+sleep 1.6
 got=$("${IPC[@]}" debugWheel 10 | json "['minutes']")
 [[ "$got" == "40" ]] && ok "wheel: +10 while running -> 40" || bad "wheel running gave '$got'"
 
