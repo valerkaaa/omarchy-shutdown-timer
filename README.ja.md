@@ -156,13 +156,26 @@ omarchy plugin enable honor.shutdown-timer
 
 ```bash
 omarchy plugin update honor.shutdown-timer   # 最新リリースを取得
+
+# タイマーが動いているときは先に実行：取り消し、デーモン停止、停止の確認まで
+~/.config/omarchy/plugins/honor.shutdown-timer/control.sh uninstall
+
 omarchy plugin disable honor.shutdown-timer  # ファイルは残し、ウィジェットを隠す
 omarchy plugin remove honor.shutdown-timer   # アンインストール（ファイル + バー項目）
 ```
 
-削除はプラグインディレクトリとバー項目を片付けます。
-`~/.local/state/omarchy/plugins/shutdown-timer/` の状態は意図的に残すので、
-入れ直せば履歴が戻ります。完全に消すなら手で削除してください。
+`uninstall` はプラグインディレクトリの中にあるので、ファイルを消す前に実行して
+ください。`omarchy plugin remove` はプラグインに何も呼ばずにディレクトリを消します
+——削除フックは存在しません——そのため保証はデーモン側にあります。デーモンは毎回
+自分のディレクトリを確認し、プラグインが消えていればタイマーを取り消して終了し、
+電源を切りません。動作中のタイマーは 1 秒以内、待機中のデーモンは 1 分以内に
+気づきます。
+
+`omarchy plugin disable` はデーモンと動いているタイマーを残しますが、ウィジェット
+とカウントダウン表示は消えます——タイマーがあるなら先に解除してください。
+
+削除後も `~/.local/state/omarchy/plugins/shutdown-timer/` の状態は意図的に
+残るので、入れ直せば履歴が戻ります。完全に消すなら手で削除してください。
 
 ### 依存
 

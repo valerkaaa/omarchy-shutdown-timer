@@ -1,5 +1,39 @@
 # Changelog
 
+## 3.0.5 — removal takes the daemon with it
+
+- `omarchy plugin remove` deletes the plugin directory and has no hook into the
+  plugin, so the detached daemon kept its armed timer after the widget was
+  gone: the machine could power off minutes after the user removed the thing
+  that asked it to. The daemon now checks its own directory on every pass, and
+  once the files are gone it cancels the timer and exits instead of acting.
+  The last-moment gate checks it too, so a removal that lands while the final
+  guards are running cannot be outrun by the action either.
+  `tests/test_remove.sh` deletes a scratch copy with 120 s left and again from
+  inside the final checks: no action fires, the state ends IDLE, the lock is
+  released.
+- `control.sh uninstall` (alias `disarm`) is the clean path before `disable` or
+  `remove`: it cancels through the daemon, stops it, and waits for the process
+  to disappear and the lock to be free. `daemon-stop` no longer reports
+  success before the daemon has exited — SIGTERM is confirmed, SIGKILL after
+  5 s, then the lock is checked.
+- `control.sh ensure` no longer treats a daemon started from a deleted copy as
+  the live one: when the script it was started from is gone, it is stopped and
+  this installation gets its own daemon. The idle tick is a minute instead of
+  ten, so a removed daemon notices its directory disappearing promptly.
+- `control.sh send` ensures the daemon first: the widget talks to the daemon
+  through `send`, and after a `daemon-stop` (or a crash) it used to arm timers
+  into a channel nobody read until the next shell restart. `control.sh status`
+  now exits 0 when there are no schedules, instead of returning the status of
+  its last arithmetic test.
+- `tests/test_state_files.sh` waited only for the word COUNTDOWN after a
+  simulated wake, which the test's own `targetTime` rewrite had already put in
+  the file; on a loaded machine it read the stale window and could fail with a
+  negative delta. It now waits for the window the daemon actually opens.
+- README (all four languages): the removal section now says to run
+  `control.sh uninstall` first, that `disable` keeps an armed daemon, and what
+  the daemon does if the files are removed without the disarm step.
+
 ## 3.0.4 — the last second, and the token
 
 - A pause written while the daemon was inside its final checks was recorded as

@@ -147,12 +147,24 @@ omarchy plugin enable honor.shutdown-timer
 
 ```bash
 omarchy plugin update honor.shutdown-timer   # 拉取最新发布
+
+# 有计时在跑时先执行：取消、停止守护进程，并确认它真的停了
+~/.config/omarchy/plugins/honor.shutdown-timer/control.sh uninstall
+
 omarchy plugin disable honor.shutdown-timer  # 保留文件，隐藏控件
 omarchy plugin remove honor.shutdown-timer   # 卸载（文件 + 状态栏条目）
 ```
 
-卸载会清掉插件目录和状态栏条目；`~/.local/state/omarchy/plugins/shutdown-timer/`
-里的运行状态是故意留下的，重装后历史还在。要彻底重置就手动删掉它。
+`uninstall` 在插件目录里，所以要在删文件之前运行。`omarchy plugin remove` 不会
+回调插件，直接删掉目录 —— Omarchy 没有删除钩子 —— 因此保证放在守护进程里：它每轮
+都检查自己的目录，插件一旦消失就取消计时并退出，而不是关机。运行中的计时 1 秒内
+被发现，空闲的守护进程 1 分钟内发现。
+
+`omarchy plugin disable` 会保留守护进程和已经启动的计时，但控件和倒计时界面都没了
+—— 有计时的话先解除。
+
+删除后 `~/.local/state/omarchy/plugins/shutdown-timer/` 里的运行状态是故意留下的，
+重装后历史还在。要彻底重置就手动删掉它。
 
 ### 依赖
 

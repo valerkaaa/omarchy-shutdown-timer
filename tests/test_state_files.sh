@@ -90,9 +90,19 @@ overlay_window() { # want_seconds label
     sleep 0.1
   done
   kill -STOP "$T_DAEMON_PID"; sleep 6; kill -CONT "$T_DAEMON_PID"
-  t_wait_for status COUNTDOWN 6 || t_fail "$label: no countdown window after the wake"
-  local now delta; now=$(date +%s)
-  delta=$(( $(t_state targetTime) - now ))
+  # The status alone is not enough: the state may still be the COUNTDOWN the
+  # test itself caused by rewriting targetTime (target already in the past),
+  # and the daemon needs a tick after SIGCONT to open the real window. Wait for
+  # the *target*, not for the status word.
+  local i now target delta
+  for i in $(seq 1 60); do
+    now=$(date +%s); target=$(t_state targetTime)
+    [[ "$target" =~ ^-?[0-9]+$ ]] || { sleep 0.1; continue; }
+    delta=$(( target - now ))
+    [[ "$(t_state status)" == "COUNTDOWN" ]] && (( delta >= want - 4 && delta <= want + 2 )) && break
+    sleep 0.1
+  done
+  [[ "$(t_state status)" == "COUNTDOWN" ]] || t_fail "$label: no countdown window after the wake"
   (( delta >= want - 4 && delta <= want + 2 )) \
     || t_fail "$label: window is ${delta}s, expected about ${want}s"
   t_pass "$label: window is ~${want}s (${delta}s)"

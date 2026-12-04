@@ -330,6 +330,12 @@ Item {
   }
 
   // ---------- startup ----------
+  // There is deliberately no matching stop here. `omarchy plugin remove` has
+  // no hook into the plugin, and QML destruction is not a removal signal: the
+  // shell destroys this object on every restart, while a timer must survive
+  // that. Removal is handled where the evidence is — daemon.sh watches its own
+  // directory and disarms instead of firing once the files are gone. The
+  // documented clean path is `control.sh uninstall` (cancel, stop, verify).
   Component.onCompleted: {
     writeSettings()
     // Give it a moment then ensure daemon

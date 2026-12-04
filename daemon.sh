@@ -8,7 +8,7 @@
 # Канал команд — файл control (совместимость и fallback прямой записью) плюс
 # FIFO-пробуждение: short `control.sh` пишет файл и толкает FIFO, демон спит
 # на `read -t` (bash builtin, без форков) и просыпается мгновенно. В IDLE без
-# расписания демон просыпается раз в 10 минут, а не каждую секунду.
+# расписания демон просыпается раз в минуту, а не каждую секунду.
 #
 # Состояние: state.json (атомарная запись через mv). Переживает kill -9:
 # при старте ACTIVE/PAUSED восстанавливается, а если время истекло в простое —
@@ -33,6 +33,18 @@ FIFO="$STATE_DIR/wake"
 PID_FILE="$STATE_DIR/daemon.pid"
 LOCK_FILE="$STATE_DIR/daemon.lock"
 LOG_FILE="$STATE_DIR/daemon.log"
+
+# The daemon is deliberately detached and survives the shell — that is what
+# makes a timer reliable across a UI restart. The same detachment means it can
+# outlive the plugin itself: `omarchy plugin remove` deletes the directory and
+# has no hook to stop us, so a daemon born from those files would still power
+# the machine off on a timer armed before the widget disappeared. The one fact
+# below is checked on every pass and again at the last moment before an action:
+# no plugin files, no firing.
+PLUGIN_DIR="${BASH_SOURCE[0]%/*}"
+[[ "$PLUGIN_DIR" == "${BASH_SOURCE[0]}" ]] && PLUGIN_DIR="$PWD"
+[[ "$PLUGIN_DIR" == /* ]] || PLUGIN_DIR="$PWD/$PLUGIN_DIR"
+plugin_removed() { [[ ! -d "$PLUGIN_DIR" ]]; }
 
 OMARCHY_BIN="${OMARCHY_PATH:-/usr/share/omarchy}"
 NOTIFY_SEND="${OMARCHY_BIN}/bin/omarchy-notification-send"
@@ -641,6 +653,12 @@ drain_control() {
 final_gate() { # local_action
   drain_control
   read_state
+  # The plugin's files are the last thing to check: a removal that lands while
+  # the guards above were running must not be outrun by the action either.
+  if plugin_removed; then
+    log "plugin removed during the final checks — not firing $1"
+    return 1
+  fi
   if [[ "$status" == "IDLE" ]]; then
     log "cancel arrived during the final checks — not firing $1"
     return 1
@@ -661,6 +679,17 @@ final_gate() { # local_action
 reload_settings
 read_state
 log "daemon start (pid $$, status=$status)"
+
+# Started after the files were already gone (a stale launcher, a removed copy):
+# there is nothing to arm and nothing that could tell the user why a machine
+# powered off, so refuse to run. The pid file is removed by hand because the
+# cleanup trap below is not installed yet.
+if plugin_removed; then
+  log "plugin directory is gone ($PLUGIN_DIR) — refusing to arm anything"
+  set_state "IDLE" "" 0 0 "" 0 0 ""
+  rm -f "$PID_FILE" 2>/dev/null || true
+  exit 0
+fi
 
 now=$EPOCHSECONDS
 case "$status" in
@@ -710,6 +739,16 @@ while true; do
   reload_settings
   read_state
 
+  # The plugin can be removed at any moment, including between two ticks of a
+  # running timer. Once its directory is gone the only safe state is IDLE.
+  if plugin_removed; then
+    log "plugin removed while the daemon was running — disarming and exiting"
+    restore_fade
+    close_overlay
+    set_state "IDLE" "" 0 0 "" 0 0 ""
+    exit 0
+  fi
+
   # decide how long to sleep: to the next second while a timer runs, long in IDLE
   timeout=0.2
   if [[ "$status" == "ACTIVE" || "$status" == "COUNTDOWN" || "$status" == "COUNTDOWN_SCHED" ]]; then
@@ -724,7 +763,7 @@ while true; do
     fi
   else
     schedule_count
-    if (( SCHEDULE_N > 0 )); then timeout=30; else timeout=600; fi
+    if (( SCHEDULE_N > 0 )); then timeout=30; else timeout=60; fi
   fi
 
   # wait for a poke or the timeout; `read -t` is a builtin (no fork per tick)

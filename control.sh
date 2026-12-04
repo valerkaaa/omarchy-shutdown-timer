@@ -12,7 +12,7 @@
 #   control.sh schedule add <HH:MM> <days> [action]
 #   control.sh schedule list | remove <id>
 #   control.sh history [--json]            последние запуски
-#   control.sh ensure | daemon-stop
+#   control.sh ensure | daemon-stop | uninstall
 #   control.sh override [cmd|off]          сухой прогон: не выключать ПК
 #   control.sh send <raw>                  произвольная команда демону
 #   control.sh get-state                   сырой state.json
@@ -86,23 +86,57 @@ daemon_pid() {
 
 is_running() { daemon_pid >/dev/null 2>&1; }
 
+# Скрипт, из которого демон был запущен (аргумент после `bash`). Нужен, чтобы
+# отличить своего демона от демона, пережившего удаление своей копии плагина:
+# тот держит замок, но обслуживает уже несуществующие файлы.
+daemon_script() { # pid
+  tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -m1 'daemon\.sh$' || true
+}
+
 ensure_daemon() {
-  if ! is_running; then
-    nohup bash "$SCRIPT_DIR/daemon.sh" >> "$STATE_DIR/daemon.log" 2>&1 &
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      sleep 0.2
-      is_running && { echo "daemon started (pid $(cat "$PID_FILE"))"; return 0; }
-    done
-    echo "ERROR: daemon failed to start" >&2
-    return 1
+  if is_running; then
+    local pid script
+    pid=$(daemon_pid) || pid=""
+    script=$(daemon_script "$pid")
+    # Демон из удалённой копии замок держит, а этот экземпляр плагина остался
+    # бы без демона навсегда. Меняем его — но только когда пропажа скрипта
+    # установлена, а не предположена: относительный путь не проверить из
+    # другого каталога, и такого демона не трогаем.
+    if [[ -z "$script" || "$script" != /* || -e "$script" ]]; then
+      return 0
+    fi
+    echo "replacing a daemon started from a removed copy (pid $pid)"
+    daemon_stop >/dev/null 2>&1 || true
   fi
+  nohup bash "$SCRIPT_DIR/daemon.sh" >> "$STATE_DIR/daemon.log" 2>&1 &
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.2
+    is_running && { echo "daemon started (pid $(cat "$PID_FILE"))"; return 0; }
+  done
+  echo "ERROR: daemon failed to start" >&2
+  return 1
 }
 
 daemon_stop() {
-  local pid
+  local pid i
   if pid=$(daemon_pid); then
     kill "$pid" 2>/dev/null || true
+    # Остановку подтверждаем, а не предполагаем: следующий шаг пользователя —
+    # удалить каталог плагина, и переживший вызов демон сохранил бы таймер.
+    for i in $(seq 1 50); do   # до 5 с; ловушка cleanup срабатывает сразу
+      proc_is_daemon "$pid" || break
+      sleep 0.1
+    done
+    if proc_is_daemon "$pid"; then
+      kill -KILL "$pid" 2>/dev/null || true
+      for i in $(seq 1 20); do proc_is_daemon "$pid" || break; sleep 0.1; done
+    fi
+    rm -f "$PID_FILE" 2>/dev/null || true
+    if is_running; then
+      echo "ERROR: daemon $pid is still running" >&2
+      return 1
+    fi
     echo "daemon stopped (pid $pid)"
   else
     # Устаревший номер не должен пережить демона: иначе он же станет уликой
@@ -318,6 +352,7 @@ cmd_status() {
   fi
   local scount; scount=$(state_field scheduleCount 0)
   (( scount > 0 )) && echo "Schedules: $scount"
+  return 0
 }
 
 cmd_schedule() {
@@ -377,6 +412,46 @@ cmd_history() {
   done < "$HISTORY_FILE"
 }
 
+# ---------- removal ----------
+#
+# `omarchy plugin remove` deletes the directory and has no hook into the
+# plugin. The daemon refuses to fire once its files are gone, so removal alone
+# is already safe — this is the clean path the README tells people to run: the
+# timer is cancelled through the daemon, the daemon is stopped, and both facts
+# are verified before the caller deletes anything.
+#
+# The state file is written directly only when no daemon can acknowledge the
+# cancel; `daemon_pid` has just said there is none, so nothing can race it.
+write_idle_state() {
+  local sc=0
+  [[ -f "$SCHEDULES_FILE" ]] && sc=$(grep -c . "$SCHEDULES_FILE" 2>/dev/null || true)
+  printf '{"status":"IDLE","action":"","timeLeft":0,"targetTime":0,"mode":"","startTime":0,"snoozeCount":0,"reason":"","scheduleCount":%s,"dnd":false,"pid":0}\n' "${sc:-0}" > "$STATE_FILE"
+}
+
+cmd_uninstall() {
+  local pid
+  if pid=$(daemon_pid); then
+    send_command "cancel"
+    local i
+    for i in $(seq 1 30); do
+      [[ "$(state_field status IDLE)" == "IDLE" ]] && break
+      sleep 0.1
+    done
+    # `daemon_stop` returns non-zero if the process survived; the caller must
+    # not delete the plugin in that case.
+    daemon_stop || return 1
+  else
+    write_idle_state
+    daemon_stop
+  fi
+  # A daemon that wrote its in-memory ACTIVE one last time before dying must
+  # not leave an armed state behind the disarm.
+  if [[ "$(state_field status IDLE)" != "IDLE" ]]; then
+    write_idle_state
+  fi
+  echo "timer disarmed — nothing will fire after the plugin is removed"
+}
+
 # ---------- main ----------
 
 main() {
@@ -385,8 +460,9 @@ main() {
   case "$subcmd" in
     ensure)      ensure_daemon ;;
     daemon-stop) daemon_stop ;;
+    uninstall|disarm) cmd_uninstall ;;
     override)    cmd_override "${1:-status}" ;;
-    send)        send_command "${1:? send <cmd>}" ;;
+    send)        ensure_daemon >/dev/null 2>&1 || { echo "ERROR: daemon is not running" >&2; exit 1; }; send_command "${1:? send <cmd>}" ;;
     get-state)   get_state ;;
     set)         cmd_set "$@" ;;
     set-seconds) cmd_set_seconds "$@" ;;

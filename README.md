@@ -160,13 +160,28 @@ manifest.
 
 ```bash
 omarchy plugin update honor.shutdown-timer   # pull the latest release
+
+# run this first when a timer is armed: cancels it, stops the daemon and
+# verifies that the daemon is really gone
+~/.config/omarchy/plugins/honor.shutdown-timer/control.sh uninstall
+
 omarchy plugin disable honor.shutdown-timer  # keep the files, hide the widget
 omarchy plugin remove honor.shutdown-timer   # uninstall (files + bar entry)
 ```
 
-Removal cleans the plugin directory and its bar entry; the runtime state under
-`~/.local/state/omarchy/plugins/shutdown-timer/` is left behind on purpose, so a
-re-install finds its history. Delete it by hand for a full reset.
+`uninstall` lives inside the plugin directory, so it has to run before the
+files are deleted. `omarchy plugin remove` deletes them without calling into
+the plugin — there is no removal hook — so the guarantee lives in the daemon:
+it checks its own directory on every pass and, once the plugin is gone,
+cancels the timer and exits instead of powering the machine off. An armed
+timer is noticed within a second, an idle daemon within a minute.
+
+`omarchy plugin disable` keeps the daemon and an armed timer running, but the
+widget and the countdown overlay are gone — disarm first if a timer is set.
+
+Removal leaves the runtime state under
+`~/.local/state/omarchy/plugins/shutdown-timer/` on purpose, so a re-install
+finds its history. Delete it by hand for a full reset.
 
 ### Dependencies
 
