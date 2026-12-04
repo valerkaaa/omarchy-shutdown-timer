@@ -1,5 +1,33 @@
 # Changelog
 
+## 3.0.9 — a request that is not on disk is not a request that happened
+
+- A scheduled countdown was armed before the last-fired stamp was saved, and
+  the result of that write was ignored. On a read-only or full state dir the
+  occurrence stayed unmarked, so after the first countdown was consumed the
+  next IDLE tick re-armed the same occurrence and fired it again. The stamp is
+  now required before arming: if it cannot be written the daemon logs and
+  skips the occurrence (a later tick retries), and if the stamp is saved but
+  the countdown cannot be, the occurrence stays consumed — at-most-once.
+- Cancel, pause and snooze wrote the new state and then closed the overlay
+  without checking the write. A failed write left the previous timer armed, so
+  the user saw the overlay go away and the machine still powered off. These
+  requests are now pending: the overlay closes, the fade is restored and the
+  history is written only after the new state is committed; while a request is
+  pending the final gate refuses to fire, and the request is retried on every
+  tick until it lands. A new timer command supersedes a pending request, so the
+  user's last intent wins.
+- `tests/test_schedule_persist.sh` blocks the stamp write with a directory at
+  `schedules.tsv.tmp`: on `662da67` the schedule arms and fires without a stamp
+  (state `COUNTDOWN_SCHED`); on 3.0.9 no countdown while blocked, one arming
+  after the blocker is removed, exactly one fire and no re-arm (8 checks).
+- `tests/test_pending_request.sh` blocks `state.json.tmp` and sends cancel or
+  pause: on `662da67` there is no refusal line, the cancel is lost and the
+  previous timer fires (5 passed, 8 failed); on 3.0.9 the request stays pending,
+  nothing fires, it lands once the write works, and a restart stays `IDLE`
+  (12/12). Both tests run against an isolated `XDG_STATE_HOME` with
+  `ACTION_OVERRIDE=echo`, so no real power action can run.
+
 ## 3.0.8 — no state on disk, no power action
 
 - `write_state` updated its cache (`state_line`) before the temp write and the

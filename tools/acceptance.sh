@@ -133,8 +133,13 @@ else
 fi
 
 # 12. all tests green, bash -n clean
-out=$(timeout 550 bash tests/run_all.sh 2>&1 | tail -1)
-[[ "$out" == *"ALL GREEN"* ]] && ok "run_all.sh: ALL GREEN" || bad "suite: $out"
+# The suite drives the live widget, so start it from a still timer: a timer
+# left running by an earlier acceptance check makes the live tests flaky.
+bash control.sh cancel >/dev/null 2>&1
+sleep 1
+out=$(timeout 550 bash tests/run_all.sh 2>&1)
+printf '%s\n' "$out" >> "$TEST_LOG"
+[[ "$out" == *"ALL GREEN"* ]] && ok "run_all.sh: ALL GREEN" || bad "suite: $(printf '%s\n' "$out" | grep -E 'FAILED|SUITE' | tr '\n' ' ')"
 check "bash -n daemon.sh && bash -n control.sh" "bash -n clean"
 
 # 13. no QML errors in the live log — only OUR files count.

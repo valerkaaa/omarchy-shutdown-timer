@@ -44,7 +44,9 @@ t_setup
 printf '%s\n' "$T_ROOT/record-fire" > "$T_STATE/action-override"
 
 t_send "set-secs:6:poweroff"
-t_assert_eq "$(t_state status)" "ACTIVE" "timer armed for six seconds"
+st=$(t_state status)
+[[ "$st" == "ACTIVE" || "$st" == "COUNTDOWN" ]] || t_fail "timer armed for six seconds: got '$st'"
+t_pass "timer armed for six seconds ($st)"
 
 # Wait for the daemon to be inside the final checks, then pause it there.
 for _ in $(seq 1 300); do

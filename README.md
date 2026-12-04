@@ -351,6 +351,13 @@ Most of it runs without a live shell, so it works over SSH.
   (the daemon retries) — so a shutdown or reboot in the middle cannot leave an
   expired timer for the next boot, and a full disk cannot power the machine
   off twice.
+- Cancel, pause and snooze are requests that must reach the disk: the overlay
+  closes and the fade returns only after the new state is committed, and while
+  a request is pending the daemon refuses to fire and retries it every tick.
+  A full disk cannot silently turn a cancel into a shutdown.
+- A schedule arms only after its last-fired stamp is saved. If the stamp cannot
+  be written the occurrence is skipped and retried later; it is never re-armed
+  after its first countdown.
 
 ## Files
 

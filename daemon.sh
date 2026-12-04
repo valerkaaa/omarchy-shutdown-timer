@@ -322,6 +322,7 @@ notify_in()    { if [[ "$ui_lang" == "ru" ]]; then echo "через";   else ech
 
 status="IDLE"; action=""; time_left=0; target_time=0
 persist_warned_at=0
+pending_warned_at=0
 mode=""; start_time=0; snooze_count=0; reason=""
 
 read_state() {
@@ -353,11 +354,14 @@ write_state() {
   # The cache describes what is committed, not what was attempted: if the
   # temp write or the rename fails, a retry must write again instead of
   # matching state_line and reporting a success that never reached the disk.
-  if printf '%s\n' "$line" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"; then
-    state_line="$line"
-    return 0
+  if ! printf '%s\n' "$line" > "$STATE_FILE.tmp"; then
+    return 1
   fi
-  return 1
+  if ! mv -f "$STATE_FILE.tmp" "$STATE_FILE"; then
+    return 1
+  fi
+  state_line="$line"
+  return 0
 }
 
 set_state() {
@@ -382,6 +386,42 @@ consume_one_shot() { # action target
     persist_warned_at=$EPOCHSECONDS
   fi
   return 1
+}
+
+# A user request (cancel, pause, snooze) whose state change has not reached the
+# disk yet. While one is pending the daemon refuses to fire: the request must
+# win over the timer. The visible effects (closing the overlay, restoring the
+# fade) happen only after the new state is committed, so a failed write cannot
+# look like a successful cancel.
+pending_kind=""
+pending_status=""; pending_action=""; pending_time_left=0; pending_target=0
+pending_mode=""; pending_start=0; pending_snooze=0; pending_history=""
+
+apply_pending_request() { # [retry]
+  [[ -n "$pending_kind" ]] || return 0
+  if ! set_state "$pending_status" "$pending_action" "$pending_time_left" "$pending_target" \
+       "$pending_mode" "$pending_start" "$pending_snooze" ""; then
+    return 1
+  fi
+  local kind="$pending_kind" hist="$pending_history"
+  pending_kind=""
+  case "$kind" in
+    cancel) restore_fade; close_overlay; announced_early=false; announced_countdown=false ;;
+    pause)  restore_fade; close_overlay ;;
+    snooze) close_overlay; announced_early=false; announced_countdown=false ;;
+  esac
+  if [[ -n "$hist" ]]; then append_history "${hist%%|*}" "${hist#*|}"; fi
+  [[ "${1:-}" == "retry" ]] && log "pending $kind persisted after a failed write"
+  return 0
+}
+
+request_state() { # kind status action left target mode start snooze history
+  pending_kind="$1"; pending_status="$2"; pending_action="$3"; pending_time_left="$4"
+  pending_target="$5"; pending_mode="$6"; pending_start="$7"; pending_snooze="$8"
+  pending_history="${9:-}"
+  if apply_pending_request; then return 0; fi
+  log "user request '$1' could not be persisted — the timer is inhibited until it can"
+  return 0
 }
 
 # ---------- history ----------
@@ -420,13 +460,27 @@ check_schedules() {
     [[ "$last" == "$today" ]] && continue
     days_match "$days" || continue
     fired_any=true
-    # mark fired first (atomic-enough: single rewrite below)
-    awk -F'\t' -v id="$id" -v today="$today" 'BEGIN{OFS="\t"} $1==id{$5=today} {print}' \
-      "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" && mv -f "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"
+    # The stamp is the occurrence's only record. Arm the countdown only after
+    # it is committed: a failed write would leave the occurrence unmarked and
+    # the next IDLE tick would re-arm it after the first countdown is consumed.
+    if ! awk -F'\t' -v id="$id" -v today="$today" 'BEGIN{OFS="\t"} $1==id{$5=today} {print}' \
+         "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp"; then
+      log "schedule $id not armed: could not write the last-fired stamp"
+      continue
+    fi
+    if ! mv -f "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
+      log "schedule $id not armed: could not replace $SCHEDULES_FILE"
+      continue
+    fi
     now=$EPOCHSECONDS
-    set_state "COUNTDOWN_SCHED" "$act" "$overlay_seconds" "$((now + overlay_seconds))" "schedule" "$now" 0 ""
-    append_history "scheduled" "$act"
-    log "schedule $id fired ($hm $days $act)"
+    if set_state "COUNTDOWN_SCHED" "$act" "$overlay_seconds" "$((now + overlay_seconds))" "schedule" "$now" 0 ""; then
+      append_history "scheduled" "$act"
+      log "schedule $id fired ($hm $days $act)"
+    else
+      # The stamp stands: the occurrence is consumed even if the countdown
+      # could not be persisted. At-most-once beats a second firing.
+      log "schedule $id stamped for $today, but the countdown could not be persisted"
+    fi
     break
   done < "$SCHEDULES_FILE"
   $fired_any && return 0
@@ -537,6 +591,12 @@ arm_timer() { # seconds action mode snoozeCount
 
 process_command() {
   local cmd="$1"
+  # The user's last request wins: a new timer command supersedes a request
+  # that has not reached the disk yet, so a pending pause/cancel cannot apply
+  # itself to a timer the user has just re-armed.
+  case "$cmd" in
+    set:*|set-secs:*|set-abs:*|cancel|pause|resume|reset|snooze:*) pending_kind="" ;;
+  esac
   read_state
   case "$cmd" in
     set:*)
@@ -599,11 +659,16 @@ process_command() {
       ;;
     cancel)
       read_state
-      [[ "$status" == "IDLE" ]] || append_history "cancelled" "$action"
-      restore_fade
-      set_state "IDLE" "" 0 0 "" 0 0 ""
-      announced_early=false; announced_countdown=false
-      close_overlay
+      if [[ "$status" == "IDLE" ]]; then
+        restore_fade
+        close_overlay
+        announced_early=false; announced_countdown=false
+        return 0
+      fi
+      # Persist first: the overlay closes and the history records the cancel
+      # only once the IDLE state is committed. A failed write leaves the
+      # request pending, and the final gate refuses to fire while it is.
+      request_state "cancel" "IDLE" "" 0 0 "" 0 0 "cancelled|$action"
       ;;
     reset)
       read_state
@@ -627,10 +692,9 @@ process_command() {
         now=$EPOCHSECONDS
         new_target=$((target_time + mins * 60))
         new_left=$((new_target - now))
-        set_state "ACTIVE" "$action" "$new_left" "$new_target" "$mode" "$start_time" "$((snooze_count + 1))" ""
-        announced_early=false; announced_countdown=false
-        append_history "snoozed" "$action"
-        close_overlay
+        # The new deadline exists only once it is on disk; until then the
+        # request is pending and the old timer must not fire.
+        request_state "snooze" "ACTIVE" "$action" "$new_left" "$new_target" "$mode" "$start_time" "$((snooze_count + 1))" "snoozed|$action"
       fi
       ;;
     pause)
@@ -639,9 +703,10 @@ process_command() {
         local now frozen
         now=$EPOCHSECONDS
         frozen=$((target_time - now)); (( frozen < 0 )) && frozen=0
-        restore_fade
-        set_state "PAUSED" "$action" "$frozen" 0 "" "$start_time" "$snooze_count" ""
-        close_overlay
+        # The frozen remainder is captured now; the overlay closes only after
+        # PAUSED is committed. A failed write leaves the pause pending and the
+        # final gate refuses to fire.
+        request_state "pause" "PAUSED" "$action" "$frozen" 0 "" "$start_time" "$snooze_count"
       fi
       ;;
     resume)
@@ -730,6 +795,13 @@ final_gate() { # local_action
   fi
   if plugin_disabled; then
     log "plugin disabled during the final checks — not firing $1"
+    return 1
+  fi
+  if [[ -n "$pending_kind" ]]; then
+    if (( EPOCHSECONDS - pending_warned_at >= 60 )); then
+      log "a user request is still pending — not firing $1"
+      pending_warned_at=$EPOCHSECONDS
+    fi
     return 1
   fi
   if [[ "$status" == "IDLE" ]]; then
@@ -833,6 +905,15 @@ while true; do
     exit 0
   fi
 
+  # A user request that could not be persisted is retried before anything else;
+  # while it is pending the final gate refuses to fire.
+  if [[ -n "$pending_kind" ]]; then
+    if ! apply_pending_request retry; then
+      # set_state overwrote the in-memory view; trust what is on disk.
+      read_state
+    fi
+  fi
+
   # decide how long to sleep: to the next second while a timer runs, long in IDLE
   timeout=0.2
   if [[ "$status" == "ACTIVE" || "$status" == "COUNTDOWN" || "$status" == "COUNTDOWN_SCHED" ]]; then
@@ -849,6 +930,8 @@ while true; do
     schedule_count
     if (( SCHEDULE_N > 0 )); then timeout=30; else timeout=60; fi
   fi
+  # A pending user request must be retried promptly, even from IDLE/PAUSED.
+  [[ -n "$pending_kind" ]] && timeout=0.2
 
   # wait for a poke or the timeout; `read -t` is a builtin (no fork per tick)
   read -t "$timeout" -u 9 _poke || true
