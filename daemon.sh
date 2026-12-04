@@ -891,12 +891,16 @@ while true; do
         # so it arrived after do_action had already fired. final_gate() reads
         # the channel and the state once more at the last moment.
         final_gate "$local_action" || continue
+        # Consume the one-shot before dispatching: a shutdown or reboot can
+        # stop this process inside do_action, and an expired ACTIVE left on
+        # disk would fire the same timer again on the next boot — a reboot
+        # loop, for reboot. At-most-once is the right trade for a power action.
+        set_state "IDLE" "$local_action" 0 "$target_time" "" 0 0 ""
         append_history "executed" "$local_action"
         log "firing $local_action"
         do_action "$local_action"
         run_webhook "$local_action"
         restore_fade
-        set_state "IDLE" "$local_action" 0 "$target_time" "" 0 0 ""
       elif [[ "$(settings_field ambientFade false)" == "true" ]] \
            && (( time_left <= $(num_setting fadeMinutes 5 1 30) * 60 )) \
            && (( time_left > overlay_seconds )); then
@@ -944,12 +948,16 @@ while true; do
         # re-armed timer written while the process guard ran must not be outrun
         # by the power action.
         final_gate "$local_action" || continue
+        # Same at-most-once rule as the ACTIVE branch: the state says IDLE
+        # before the action runs, so a shutdown in the middle of do_action
+        # cannot leave an expired timer for the next boot to fire again.
+        from_status="$status"
+        set_state "IDLE" "$local_action" 0 "$target_time" "" 0 0 ""
         append_history "executed" "$local_action"
-        log "firing $local_action (from $status)"
+        log "firing $local_action (from $from_status)"
         do_action "$local_action"
         run_webhook "$local_action"
         restore_fade
-        set_state "IDLE" "$local_action" 0 "$target_time" "" 0 0 ""
       else
         write_state
       fi

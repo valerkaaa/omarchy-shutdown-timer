@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.0.7 — a one-shot fires once
+
+- A power action was dispatched before the state recorded that the timer was
+  consumed. A shutdown or reboot stops the daemon inside `do_action`, so the
+  state on disk was still `ACTIVE`/`COUNTDOWN` with a target in the past; the
+  next boot restored it and fired again — a reboot loop, for reboot. The state
+  now says `IDLE` before dispatch, in both the ACTIVE and the COUNTDOWN
+  branches: at-most-once, which is the right trade for a power action.
+- `tests/test_fire_once.sh` reproduces it the hard way: an override records the
+  action and SIGKILLs the daemon inside `do_action` (no cleanup trap at all),
+  for both branches. On `7a59de4` it fails 7 checks — state `COUNTDOWN`/`ACTIVE`
+  after the kill, a second fire after restart, two `executed` history lines; on
+  3.0.7 one dispatch, `IDLE` on disk, nothing restored, one history line
+  (11 checks).
+
 ## 3.0.6 — an updated build, and a disabled widget
 
 - `omarchy plugin update` changes the files in place, but the running daemon
