@@ -81,6 +81,10 @@ plugin_disabled() {
 build_fingerprint() { stat -Lc '%d:%i:%s:%Y' -- "$PLUGIN_DIR/daemon.sh" 2>/dev/null || true; }
 
 disarm_now() {
+  # Removal/disable ends every request: a pending set must not re-arm a timer
+  # for a plugin that is no longer there.
+  clear_pending_file
+  pending_kind=""
   restore_fade
   close_overlay
   set_state "IDLE" "" 0 0 "" 0 0 ""
@@ -96,6 +100,10 @@ ACTION_OVERRIDE="${ACTION_OVERRIDE:-}"
 # `control.sh override`; unlike ACTION_OVERRIDE it does not need a restart, so
 # an E2E can exercise a real firing without powering the machine off.
 OVERRIDE_FILE="$STATE_DIR/action-override"
+# A user request that could not be written into state.json lives here until the
+# replacement state is committed. It must survive a daemon restart: otherwise a
+# cancel that arrived during a broken write is lost and the old timer fires.
+PENDING_FILE="$STATE_DIR/pending.transition"
 
 log() {
   # A desktop plugin runs for months: keep the log bounded, one previous file.
@@ -397,18 +405,59 @@ pending_kind=""
 pending_status=""; pending_action=""; pending_time_left=0; pending_target=0
 pending_mode=""; pending_start=0; pending_snooze=0; pending_history=""
 
+write_pending() {
+  local line sep=$'\x1f'
+  # Unit separator, not a tab: tab is IFS whitespace, so `read` collapses a
+  # run of them and an empty field (cancel has no action) would shift the rest.
+  printf -v line "%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s" \
+    "$pending_kind" "$pending_status" "$pending_action" "$pending_time_left" "$pending_target" \
+    "$pending_mode" "$pending_start" "$pending_snooze" "$pending_history"
+  if ! printf '%s\n' "$line" > "$PENDING_FILE.tmp"; then return 1; fi
+  mv -f "$PENDING_FILE.tmp" "$PENDING_FILE"
+}
+
+clear_pending_file() {
+  [[ -n "${PENDING_FILE:-}" ]] && rm -f "$PENDING_FILE" "$PENDING_FILE.tmp" 2>/dev/null
+  return 0
+}
+
+load_pending() {
+  [[ -f "$PENDING_FILE" ]] || return 0
+  local kind pstatus paction pleft ptarget pmode pstart psnooze phist
+  IFS=$'\x1f' read -r kind pstatus paction pleft ptarget pmode pstart psnooze phist \
+    < "$PENDING_FILE" || return 0
+  case "$kind" in
+    set|reset|resume|cancel|pause|snooze) ;;
+    *) log "ignoring corrupt pending request in $PENDING_FILE"; clear_pending_file; return 0 ;;
+  esac
+  if [[ ! "$pleft" =~ ^-?[0-9]+$ || ! "$ptarget" =~ ^-?[0-9]+$ \
+        || ! "$pstart" =~ ^-?[0-9]+$ || ! "$psnooze" =~ ^-?[0-9]+$ ]]; then
+    log "ignoring corrupt pending request in $PENDING_FILE"
+    clear_pending_file
+    return 0
+  fi
+  pending_kind="$kind"; pending_status="$pstatus"; pending_action="$paction"
+  pending_time_left="$pleft"; pending_target="$ptarget"; pending_mode="$pmode"
+  pending_start="$pstart"; pending_snooze="$psnooze"; pending_history="$phist"
+  log "restored pending $kind request from $PENDING_FILE"
+  return 0
+}
+
 apply_pending_request() { # [retry]
   [[ -n "$pending_kind" ]] || return 0
   if ! set_state "$pending_status" "$pending_action" "$pending_time_left" "$pending_target" \
        "$pending_mode" "$pending_start" "$pending_snooze" ""; then
     return 1
   fi
+  # The replacement state is committed; only now may the request be dropped.
+  clear_pending_file
   local kind="$pending_kind" hist="$pending_history"
   pending_kind=""
   case "$kind" in
     cancel) restore_fade; close_overlay; announced_early=false; announced_countdown=false ;;
     pause)  restore_fade; close_overlay ;;
     snooze) close_overlay; announced_early=false; announced_countdown=false ;;
+    set|reset|resume) announced_early=false; announced_countdown=false ;;
   esac
   if [[ -n "$hist" ]]; then append_history "${hist%%|*}" "${hist#*|}"; fi
   [[ "${1:-}" == "retry" ]] && log "pending $kind persisted after a failed write"
@@ -419,6 +468,9 @@ request_state() { # kind status action left target mode start snooze history
   pending_kind="$1"; pending_status="$2"; pending_action="$3"; pending_time_left="$4"
   pending_target="$5"; pending_mode="$6"; pending_start="$7"; pending_snooze="$8"
   pending_history="${9:-}"
+  if ! write_pending; then
+    log "could not persist the pending '$1' request — holding it in memory"
+  fi
   if apply_pending_request; then return 0; fi
   log "user request '$1' could not be persisted — the timer is inhibited until it can"
   return 0
@@ -582,21 +634,14 @@ announced_countdown=false
 valid_action() { case "$1" in poweroff|reboot|suspend|hibernate|lock) return 0 ;; *) return 1 ;; esac; }
 valid_minutes() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 1440 )); }
 
-arm_timer() { # seconds action mode snoozeCount
-  local secs="$1" act="$2" m="$3" sc="${4:-0}"
+arm_timer() { # seconds action mode snoozeCount [history]
+  local secs="$1" act="$2" m="$3" sc="${4:-0}" hist="${5:-}"
   local now; now=$EPOCHSECONDS
-  set_state "ACTIVE" "$act" "$secs" "$((now + secs))" "$m" "$now" "$sc" ""
-  announced_early=false; announced_countdown=false
+  request_state "set" "ACTIVE" "$act" "$secs" "$((now + secs))" "$m" "$now" "$sc" "$hist"
 }
 
 process_command() {
   local cmd="$1"
-  # The user's last request wins: a new timer command supersedes a request
-  # that has not reached the disk yet, so a pending pause/cancel cannot apply
-  # itself to a timer the user has just re-armed.
-  case "$cmd" in
-    set:*|set-secs:*|set-abs:*|cancel|pause|resume|reset|snooze:*) pending_kind="" ;;
-  esac
   read_state
   case "$cmd" in
     set:*)
@@ -611,8 +656,7 @@ process_command() {
         log "rejected set: unknown action '$act'"
         return 0
       fi
-      arm_timer $((mins * 60)) "$act" "relative" 0
-      append_history "set" "$act"
+      arm_timer $((mins * 60)) "$act" "relative" 0 "set|$act"
       ;;
     set-secs:*)
       # Seconds exist for the short end of the range: 30 s, 1:30, 90 s. The
@@ -628,8 +672,7 @@ process_command() {
         log "rejected set-secs: unknown action '$act'"
         return 0
       fi
-      arm_timer "$secs" "$act" "relative" 0
-      append_history "set" "$act"
+      arm_timer "$secs" "$act" "relative" 0 "set|$act"
       ;;
     set-abs:*)
       # HH:MM carries its own colon, so split in two steps: the time is the
@@ -654,12 +697,11 @@ process_command() {
       now=$EPOCHSECONDS
       target=$(date -d "today $hm" +%s 2>/dev/null || echo $((now + 3600)))
       (( target <= now )) && target=$((target + 86400))
-      arm_timer $((target - now)) "$act" "absolute" 0
-      append_history "set-at" "$act"
+      arm_timer $((target - now)) "$act" "absolute" 0 "set-at|$act"
       ;;
     cancel)
       read_state
-      if [[ "$status" == "IDLE" ]]; then
+      if [[ "$status" == "IDLE" && -z "$pending_kind" ]]; then
         restore_fade
         close_overlay
         announced_early=false; announced_countdown=false
@@ -676,8 +718,7 @@ process_command() {
       now=$EPOCHSECONDS
       if [[ "$mode" == "absolute" ]]; then orig=$time_left; else orig=$((target_time - start_time)); fi
       (( orig <= 0 )) && orig=1800
-      arm_timer "$orig" "${action:-poweroff}" "${mode:-relative}" 0
-      append_history "reset" "${action:-poweroff}"
+      arm_timer "$orig" "${action:-poweroff}" "${mode:-relative}" 0 "reset|${action:-poweroff}"
       ;;
     snooze:*)
       read_state
@@ -713,8 +754,11 @@ process_command() {
       read_state
       if [[ "$status" == "PAUSED" ]]; then
         local now; now=$EPOCHSECONDS
-        set_state "ACTIVE" "$action" "$time_left" "$((now + time_left))" "$mode" "$now" "$snooze_count" ""
-        announced_early=false; announced_countdown=false
+        # Resuming is a state change like any other: the old paused state may
+        # not be left behind if the write fails, or a restart would resurrect
+        # it. Until ACTIVE is committed the timer is not running and cannot
+        # fire (PAUSED never fires).
+        request_state "resume" "ACTIVE" "$action" "$time_left" "$((now + time_left))" "$mode" "$now" "$snooze_count"
       fi
       ;;
     schedule-add:*)
@@ -883,6 +927,10 @@ drain_control
 # is frozen, so on resume the gap is seconds-to-hours instead of ~1 s — that
 # is the signal that the machine just woke up, used below to give a visible
 # countdown window instead of firing into a black screen.
+
+# A request that could not reach state.json is still on disk. Restore the hold
+# before the first tick so a restart cannot fire through a pending cancel.
+load_pending
 
 last_tick=$EPOCHSECONDS
 

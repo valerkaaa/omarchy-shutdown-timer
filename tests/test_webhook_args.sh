@@ -53,6 +53,13 @@ t_send "set-secs:6:poweroff"
 t_wait_for status IDLE 30 || t_fail "the timer never completed a firing"
 grep -q "executed" "$T_STATE/history.tsv" || t_fail "no firing was recorded"
 
+# IDLE is committed before do_action and run_webhook; wait for the shim to be
+# called, or the capture checks race the daemon on a loaded machine.
+for _ in $(seq 1 50); do
+  ls "$CAP"/*.stdin >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
 if grep -l -- "$SENTINEL" "$CAP"/*.argv >/dev/null 2>&1; then
   t_fail "the webhook URL is in curl's argv: $(cat "$CAP"/*.argv | tr '\n' ' ')"
 fi

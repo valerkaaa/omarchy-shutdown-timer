@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.0.10 — a pending request is a file, not a variable
+
+- The pending cancel/pause/snooze hold lived only in daemon memory: a restart
+  (update, crash, SIGKILL) lost it, and the previous timer fired from the state
+  on disk. The control file had already been consumed, so nothing was left to
+  retry. The request is now written to `pending.transition` before the state
+  attempt and removed only after the replacement state is committed; the daemon
+  loads it on startup and refuses to fire until it lands.
+- A later timer command cleared the in-memory hold before its own state was
+  committed. A failed write then left no hold and the old deadline fired. Every
+  state-changing command (`set`, `set-secs`, `set-abs`, `reset`, `resume`,
+  `snooze`, `cancel`, `pause`) now replaces the pending file instead of
+  clearing it, so the hold survives until the new intent is on disk. A corrupt
+  pending file is ignored and removed. `disarm_now` (plugin removed/disabled)
+  still drops it: a pending set must not re-arm for a plugin that is gone.
+- `tests/test_pending_request.sh` grew two scenarios: a restart while the state
+  is blocked (on `eeae5a6` the hold is gone and the previous timer fires; on
+  3.0.10 the request is restored from disk and lands after the unblock), and a
+  later `set` while the state is still blocked (on `eeae5a6` the old deadline
+  fires; on 3.0.10 the new 30 s timer is the one on disk and nothing fires
+  early). 18/18 on 3.0.10; 11/18 on `eeae5a6`.
+
 ## 3.0.9 — a request that is not on disk is not a request that happened
 
 - A scheduled countdown was armed before the last-fired stamp was saved, and

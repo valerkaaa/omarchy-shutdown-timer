@@ -354,7 +354,9 @@ Most of it runs without a live shell, so it works over SSH.
 - Cancel, pause and snooze are requests that must reach the disk: the overlay
   closes and the fade returns only after the new state is committed, and while
   a request is pending the daemon refuses to fire and retries it every tick.
-  A full disk cannot silently turn a cancel into a shutdown.
+  The request itself is stored in `pending.transition`, so it survives a daemon
+  restart; a later command replaces it instead of clearing the hold. A full
+  disk cannot silently turn a cancel into a shutdown.
 - A schedule arms only after its last-fired stamp is saved. If the stamp cannot
   be written the occurrence is skipped and retried later; it is never re-armed
   after its first countdown.

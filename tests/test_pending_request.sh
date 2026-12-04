@@ -127,6 +127,16 @@ sleep 7
 grep -q "request 'cancel' could not be persisted" "$S1/daemon.log" 2>/dev/null \
   && ok "the refusal is in the log" || bad "no refusal line for the cancel"
 
+# The hold must survive a restart: the request is a file, not a variable.
+kill "$pid1" 2>/dev/null || true
+sleep 0.4
+pid1=$(start_with "$TMP/p1" "$TMP/s1" "$H1") || bad "daemon did not restart (cancel)"
+PIDS+=("$pid1")
+sleep 1
+[[ "$(fires "$F1")" == "0" ]] && ok "restart with the state still blocked does not fire" || bad "restart fired through a pending cancel"
+grep -q "restored pending cancel" "$S1/daemon.log" 2>/dev/null \
+  && ok "the pending cancel is restored from disk" || bad "pending cancel is not durable across restart"
+
 rmdir "$S1/state.json.tmp"
 wait_status "$S1" IDLE 4 || bad "pending cancel not applied (status $(state_of "$S1" status))"
 sleep 0.4
@@ -164,6 +174,32 @@ wait_status "$S2" PAUSED 4 || bad "pending pause not applied (status $(state_of 
 send_raw "$S2" "cancel"
 wait_status "$S2" IDLE 4 || bad "cancel after the pause failed (status $(state_of "$S2" status))"
 [[ "$(state_of "$S2" status)" == "IDLE" ]] && ok "cancel after the pause works" || bad "cancel after the pause failed (status $(state_of "$S2" status))"
+
+# ------------------------------------------------- 3. a later command wins durably
+# A new set while the state is still broken must replace the pending request,
+# not clear the hold: the old deadline must not fire before the new state lands.
+H3="$TMP/h3"; S3="$TMP/s3/omarchy/plugins/shutdown-timer"; F3="$TMP/record3.log"
+copy_plugin "$TMP/p3"
+recorder "$TMP/record3"
+mkdir -p "$S3"
+printf '%s\n' "$TMP/record3" > "$S3/action-override"
+pid3=$(start_with "$TMP/p3" "$TMP/s3" "$H3") || { bad "daemon did not start (later set)"; exit 1; }
+PIDS+=("$pid3")
+send_raw "$S3" "set-secs:6:poweroff"
+wait_status "$S3" COUNTDOWN 6 || bad "timer did not arm (later set)"
+block_state "$S3" || bad "could not block the state write (later set)"
+send_raw "$S3" "cancel"
+send_raw "$S3" "set-secs:30:poweroff"
+sleep 7
+[[ "$(fires "$F3")" == "0" ]] && ok "the old deadline does not fire while the later set is pending" || bad "the old timer fired before the later set was committed"
+rmdir "$S3/state.json.tmp"
+wait_status "$S3" ACTIVE 5 || bad "the pending set was not applied (status $(state_of "$S3" status))"
+[[ "$(state_of "$S3" status)" == "ACTIVE" ]] && ok "the later set lands as ACTIVE" || bad "the later set did not land (status $(state_of "$S3" status))"
+left=$(state_of "$S3" timeLeft)
+(( ${left:-0} > 20 )) && ok "the new 30 s timer is the one on disk (${left}s left)" || bad "wrong deadline on disk (${left:-?}s left)"
+[[ "$(fires "$F3")" == "0" ]] && ok "no fire after the later set landed" || bad "the old timer fired after the later set landed"
+send_raw "$S3" "cancel"
+wait_status "$S3" IDLE 4 || bad "cleanup cancel failed (status $(state_of "$S3" status))"
 
 echo "  -- pending-request: $pass passed, $fail failed"
 (( fail == 0 ))
