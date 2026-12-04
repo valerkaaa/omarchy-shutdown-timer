@@ -31,6 +31,7 @@ mkdir -p "$STATE_DIR"
 STATE_FILE="$STATE_DIR/state.json"
 OVERRIDE_FILE="$STATE_DIR/action-override"
 CONTROL_FILE="$STATE_DIR/control"
+CONTROL_DIR="$STATE_DIR/control.d"
 FIFO="$STATE_DIR/wake"
 PID_FILE="$STATE_DIR/daemon.pid"
 FINGERPRINT_FILE="$STATE_DIR/daemon.fingerprint"
@@ -55,7 +56,13 @@ WEEKDAYS_EN=(Mon Tue Wed Thu Fri Sat Sun)
 # демон, и он единственный, кого можно убивать.
 proc_is_daemon() {
   [[ -r "/proc/$1/cmdline" ]] || return 1
-  tr '\0' ' ' < "/proc/$1/cmdline" | grep -q "daemon.sh"
+  local -a a=()
+  mapfile -d '' -t a < "/proc/$1/cmdline" 2>/dev/null || return 1
+  # The daemon is `bash /path/daemon.sh`. A substring match accepted
+  # `tail -f .../daemon.sh` or a spoofed argv[0], and daemon-stop could kill a
+  # stranger while leaving the real daemon alive.
+  [[ "${a[0]##*/}" == "bash" || "${a[0]##*/}" == "sh" ]] || return 1
+  [[ "${a[1]:-}" == */daemon.sh ]]
 }
 
 # pid процесса, который на самом деле держит замок (после падения демона
@@ -184,7 +191,11 @@ cmd_override() { # [cmd|off|status]
       rm -f "$OVERRIDE_FILE"; echo "override off — power actions will really run"
       ;;
     *)
-      printf '%s\n' "$want" > "$OVERRIDE_FILE"
+      local tmp
+      tmp=$(mktemp "$OVERRIDE_FILE.XXXXXX") || { echo "ERROR: cannot write the override" >&2; exit 1; }
+      if ! printf '%s\n' "$want" > "$tmp" || ! mv -f "$tmp" "$OVERRIDE_FILE"; then
+        rm -f "$tmp"; echo "ERROR: cannot write the override" >&2; exit 1
+      fi
       echo "override on — power actions will run as: $want <action>"
       ;;
   esac
@@ -202,7 +213,15 @@ state_field() { # key default — pure bash, no fork
 }
 
 send_command() {
-  printf '%s\n' "$1" > "$CONTROL_FILE"
+  # One file per command in control.d: unique temp, written fully, then moved
+  # in with its timestamped name. Two senders cannot overwrite each other, and
+  # a half-written file is never visible to the daemon.
+  local dir="$CONTROL_DIR" tmp name
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$STATE_DIR/.control.XXXXXX") || return 1
+  if ! printf '%s\n' "$1" > "$tmp"; then rm -f "$tmp"; return 1; fi
+  name="${EPOCHREALTIME//[.,]/}-$$-${RANDOM}"
+  if ! mv -f "$tmp" "$dir/$name"; then rm -f "$tmp"; return 1; fi
   # Poke the daemon so an idle sleep ends immediately. Two details matter:
   #  - the newline, because the daemon's `read` returns on a full LINE;
   #  - opening the FIFO RDWR, because a plain `>` redirect BLOCKS while no
@@ -212,6 +231,17 @@ send_command() {
     printf '\n' >&3
     exec 3>&-
   fi
+  return 0
+}
+
+# A command is submitted only when the queue file is really on disk. Callers
+# must not print "Timer set"/"cancelled" when this fails: the state directory
+# being unwritable is the one case the user can fix, and a false success hides
+# it until the timer does not fire.
+submit() { # command
+  if send_command "$1"; then return 0; fi
+  echo "ERROR: could not submit the command — $STATE_DIR is not writable" >&2
+  return 1
 }
 
 get_state() { [[ -f "$STATE_FILE" ]] && cat "$STATE_FILE" || echo '{"status":"IDLE"}'; }
@@ -307,19 +337,23 @@ days_label() { # 1,2,3 -> "Пн Ср" / "Mon Wed"
 
 cmd_set_seconds() {
   local secs="${1:? set-seconds <seconds>}" action="${2:-poweroff}"
-  [[ "$secs" =~ ^[0-9]+$ ]] && (( secs >= 5 && secs <= 86400 )) || { echo "ERROR: seconds must be 5..86400" >&2; exit 1; }
+  [[ "$secs" =~ ^[0-9]+$ ]] || { echo "ERROR: seconds must be 5..86400" >&2; exit 1; }
+  secs=$((10#$secs))
+  (( secs >= 5 && secs <= 86400 )) || { echo "ERROR: seconds must be 5..86400" >&2; exit 1; }
   valid_action "$action" || { echo "ERROR: action must be poweroff|reboot|suspend|hibernate|lock" >&2; exit 1; }
-  ensure_daemon
-  send_command "set-secs:${secs}:${action}"
+  ensure_daemon || return 1
+  submit "set-secs:${secs}:${action}" || return 1
   echo "Timer set: $(action_label "$action") in ${secs}s"
 }
 
 cmd_set() {
   local mins="${1:? set <mins>}" action="${2:-poweroff}"
-  [[ "$mins" =~ ^[0-9]+$ ]] && (( mins >= 1 && mins <= 1440 )) || { echo "ERROR: mins must be 1..1440" >&2; exit 1; }
+  [[ "$mins" =~ ^[0-9]+$ ]] || { echo "ERROR: mins must be 1..1440" >&2; exit 1; }
+  mins=$((10#$mins))
+  (( mins >= 1 && mins <= 1440 )) || { echo "ERROR: mins must be 1..1440" >&2; exit 1; }
   valid_action "$action" || { echo "ERROR: action must be poweroff|reboot|suspend|hibernate|lock" >&2; exit 1; }
-  ensure_daemon
-  send_command "set:${mins}:${action}"
+  ensure_daemon || return 1
+  submit "set:${mins}:${action}" || return 1
   echo "Timer set: $(action_label "$action") $(in_minutes "$mins")"
 }
 
@@ -327,12 +361,12 @@ cmd_at() {
   local time="${1:? at <HH:MM>}" action="${2:-poweroff}"
   valid_time "$time" || { echo "ERROR: time must be HH:MM" >&2; exit 1; }
   valid_action "$action" || { echo "ERROR: bad action" >&2; exit 1; }
-  ensure_daemon
-  send_command "set-abs:${time}:${action}"
+  ensure_daemon || return 1
+  submit "set-abs:${time}:${action}" || return 1
   echo "Timer set: $(action_label "$action") $(at_time "$time")"
 }
 
-cmd_cancel()    { ensure_daemon; send_command "cancel"; echo "Timer cancelled"; }
+cmd_cancel()    { ensure_daemon || return 1; submit cancel || return 1; echo "Timer cancelled"; }
 # The daemon refuses a snooze past the limit without a word on the wire, so the
 # CLI verifies the deadline actually moved: a silent refusal that still printed
 # "snoozed" is how the overlay used to close on a timer that never moved.
@@ -342,10 +376,13 @@ state_target() {
 }
 
 cmd_snooze() {
-  ensure_daemon
+  ensure_daemon || return 1
   local mins="${1:-5}" before after
+  [[ "$mins" =~ ^[0-9]+$ ]] || { echo "ERROR: snooze minutes must be 1..1440" >&2; return 1; }
+  mins=$((10#$mins))
+  (( mins >= 1 && mins <= 1440 )) || { echo "ERROR: snooze minutes must be 1..1440" >&2; return 1; }
   before=$(state_target)
-  send_command "snooze:$mins"
+  submit "snooze:$mins" || return 1
   sleep 0.4
   after=$(state_target)
   if [[ -n "$before" && -n "$after" ]] && (( after > before )); then
@@ -355,9 +392,9 @@ cmd_snooze() {
     return 1
   fi
 }
-cmd_pause()     { ensure_daemon; send_command "pause"; echo "Timer paused"; }
-cmd_resume()    { ensure_daemon; send_command "resume"; echo "Timer resumed"; }
-cmd_reset()     { ensure_daemon; send_command "reset"; echo "Timer reset"; }
+cmd_pause()     { ensure_daemon || return 1; submit pause || return 1; echo "Timer paused"; }
+cmd_resume()    { ensure_daemon || return 1; submit resume || return 1; echo "Timer resumed"; }
+cmd_reset()     { ensure_daemon || return 1; submit reset || return 1; echo "Timer reset"; }
 
 cmd_status() {
   local json=false
@@ -390,9 +427,9 @@ cmd_schedule() {
       valid_action "$action" || { echo "ERROR: bad action" >&2; exit 1; }
       local norm; norm=$(normalize_days "$days") || { echo "ERROR: days must be daily|weekdays|weekends|1-7 list" >&2; exit 1; }
       [[ -n "$norm" ]] || { echo "ERROR: empty days" >&2; exit 1; }
-      ensure_daemon
+      ensure_daemon || return 1
       local id; id=$(date +%s%N | tail -c 8)
-      send_command "schedule-add:${id}:${time}:${norm}:${action}"
+      submit "schedule-add:${id}:${time}:${norm}:${action}" || return 1
       sleep 0.3
       echo "Schedule added: #$id $(at_time "$time") $(days_label "$norm") — $(action_label "$action")"
       ;;
@@ -406,9 +443,9 @@ cmd_schedule() {
       ;;
     remove)
       local id="${1:? schedule remove <id>}"; id="${id#\#}"
-      ensure_daemon
-      send_command "schedule-remove:${id}"
-      sleep 0.3
+      ensure_daemon || return 1
+      submit "schedule-remove:$id" || return 1
+      sleep 0.2
       echo "Schedule #$id removed"
       ;;
     *) echo "Usage: $0 schedule {add <HH:MM> <days> [action]|list|remove <id>}" >&2; exit 1 ;;
@@ -449,15 +486,22 @@ cmd_history() {
 # The state file is written directly only when no daemon can acknowledge the
 # cancel; `daemon_pid` has just said there is none, so nothing can race it.
 write_idle_state() {
-  local sc=0
+  local sc=0 tmp
   [[ -f "$SCHEDULES_FILE" ]] && sc=$(grep -c . "$SCHEDULES_FILE" 2>/dev/null || true)
-  printf '{"status":"IDLE","action":"","timeLeft":0,"targetTime":0,"mode":"","startTime":0,"snoozeCount":0,"reason":"","scheduleCount":%s,"dnd":false,"pid":0}\n' "${sc:-0}" > "$STATE_FILE"
+  tmp=$(mktemp "$STATE_FILE.XXXXXX") || return 1
+  if ! printf '{"status":"IDLE","action":"","timeLeft":0,"targetTime":0,"mode":"","startTime":0,"snoozeCount":0,"reason":"","scheduleCount":%s,"dnd":false,"pid":0}\n' "${sc:-0}" > "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  mv -f "$tmp" "$STATE_FILE"
 }
 
 cmd_uninstall() {
   local pid
   if pid=$(daemon_pid); then
-    send_command "cancel"
+    # A command that cannot be published (read-only state dir) must not abort
+    # the removal before daemon_stop: stopping the process is the part that
+    # keeps a later fire from happening.
+    send_command "cancel" || true
     local i
     for i in $(seq 1 30); do
       [[ "$(state_field status IDLE)" == "IDLE" ]] && break
@@ -488,7 +532,7 @@ main() {
     daemon-stop) daemon_stop ;;
     uninstall|disarm) cmd_uninstall ;;
     override)    cmd_override "${1:-status}" ;;
-    send)        ensure_daemon >/dev/null 2>&1 || { echo "ERROR: daemon is not running" >&2; exit 1; }; send_command "${1:? send <cmd>}" ;;
+    send)        ensure_daemon >/dev/null 2>&1 || { echo "ERROR: daemon is not running" >&2; exit 1; }; submit "${1:? send <cmd>}" || exit 1 ;;
     get-state)   get_state ;;
     set)         cmd_set "$@" ;;
     set-seconds) cmd_set_seconds "$@" ;;

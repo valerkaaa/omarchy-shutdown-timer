@@ -63,7 +63,12 @@ poke() {
 }
 
 send_raw() { # state-dir command
-  printf '%s\n' "$2" > "$1/control"
+  local t name
+  mkdir -p "$1/control.d" || return 1
+  t=$(mktemp "$1/.control.XXXXXX") || return 1
+  printf '%s\n' "$2" > "$t" || { rm -f "$t"; return 1; }
+  name="${EPOCHREALTIME//[.,]/}-$$-${RANDOM}"
+  mv -f "$t" "$1/control.d/$name" || return 1
   poke "$1"
 }
 
@@ -200,6 +205,56 @@ left=$(state_of "$S3" timeLeft)
 [[ "$(fires "$F3")" == "0" ]] && ok "no fire after the later set landed" || bad "the old timer fired after the later set landed"
 send_raw "$S3" "cancel"
 wait_status "$S3" IDLE 4 || bad "cleanup cancel failed (status $(state_of "$S3" status))"
+
+# ------------------------------------------- 4. an overdue pending request
+# A pending set whose deadline passed while the write was blocked must get the
+# countdown window, not fire one second after the write recovers.
+H4="$TMP/h4"; S4="$TMP/s4/omarchy/plugins/shutdown-timer"; F4="$TMP/record4.log"
+copy_plugin "$TMP/p4"
+recorder "$TMP/record4"
+mkdir -p "$S4"
+printf '%s\n' "$TMP/record4" > "$S4/action-override"
+pid4=$(start_with "$TMP/p4" "$TMP/s4" "$H4") || { bad "daemon did not start (overdue)"; exit 1; }
+PIDS+=("$pid4")
+send_raw "$S4" "set-secs:6:poweroff"
+wait_status "$S4" COUNTDOWN 6 || bad "timer did not arm (overdue)"
+block_state "$S4" || bad "could not block the state write (overdue)"
+send_raw "$S4" "set-secs:6:poweroff"
+sleep 8
+rmdir "$S4/state.json.tmp"
+wait_status "$S4" COUNTDOWN 5 || bad "overdue pending did not open a window (status $(state_of "$S4" status))"
+sleep 1
+[[ "$(fires "$F4")" == "0" ]] && ok "an overdue pending set does not fire immediately" || bad "an overdue pending set fired without a window"
+[[ "$(state_of "$S4" status)" == "COUNTDOWN" ]] && ok "the overdue pending set is counting down" || bad "overdue pending status is $(state_of "$S4" status)"
+send_raw "$S4" "cancel"
+wait_status "$S4" IDLE 4 || bad "cleanup cancel failed (overdue)"
+
+# ------------------------------------------- 5. derived command on pending view
+# A snooze sent while a pending set holds a newer deadline must add to that
+# deadline, not to the superseded state.json (120 s in the wrong direction).
+H5="$TMP/h5"; S5="$TMP/s5/omarchy/plugins/shutdown-timer"; F5="$TMP/record5.log"
+copy_plugin "$TMP/p5"
+recorder "$TMP/record5"
+mkdir -p "$S5"
+printf '%s\n' "$TMP/record5" > "$S5/action-override"
+pid5=$(start_with "$TMP/p5" "$TMP/s5" "$H5") || { bad "daemon did not start (derived)"; exit 1; }
+PIDS+=("$pid5")
+send_raw "$S5" "set:2:poweroff"
+wait_status "$S5" ACTIVE 6 || bad "timer did not arm (derived)"
+block_state "$S5" || bad "could not block the state write (derived)"
+send_raw "$S5" "set-secs:30:poweroff"
+send_raw "$S5" "snooze:5"
+rmdir "$S5/state.json.tmp"
+wait_status "$S5" ACTIVE 5 || bad "derived request did not land (status $(state_of "$S5" status))"
+left=0
+for _ in $(seq 1 60); do
+  left=$(state_of "$S5" timeLeft)
+  (( ${left:-0} > 300 )) && break
+  sleep 0.1
+done
+(( left >= 315 && left <= 335 )) && ok "snooze on a pending set adds to the new deadline (${left}s)" || bad "snooze used the old deadline (${left}s left, want ~330)"
+send_raw "$S5" "cancel"
+wait_status "$S5" IDLE 4 || bad "cleanup cancel failed (derived)"
 
 echo "  -- pending-request: $pass passed, $fail failed"
 (( fail == 0 ))

@@ -28,7 +28,10 @@ Item {
   readonly property color popupBorder: Commons.Color.popups.border
   readonly property color muted: Commons.Color.muted
   readonly property string fontFamily: Style.font.family
-  readonly property bool reducedMotion: settings && settings.reducedMotion === true
+  readonly property bool reducedMotion: settings && (settings.reducedMotion === true || String(settings.reducedMotion) === "true")
+  // The +5 / Enter shortcut must use the configured step, not a hardcoded 5:
+  // the popup honours snoozeMins, the overlay used to ignore it.
+  readonly property int snoozeMinutes: settings && settings.snoozeMins !== undefined ? Math.max(1, parseInt(String(settings.snoozeMins), 10) || 5) : 5
 
   // ---------- localization ----------
   readonly property string systemLang: Quickshell.env("LC_ALL") || Quickshell.env("LC_MESSAGES") || Quickshell.env("LANG") || "en"
@@ -57,6 +60,10 @@ Item {
   property int startTime: 0
   property int totalSeconds: 30
   property int tick: 0
+  // Quickshell ignores a command while the previous one runs; a fast Esc then
+  // Enter used to lose the second action. Keep an ordered queue.
+  property var pendingCommands: []
+  property bool actionFailed: false
 
   // ---------- IPC: omarchy-shell honor.shutdown-timer:overlay [show|hide|cancel|snooze] ----------
   IpcHandler {
@@ -75,6 +82,7 @@ Item {
   // ---------- lifecycle ----------
   function open(payloadJson) {
     root.opened = true
+    root.loaded = false
     root.refresh()
     // A window summoned with nothing to count down is a dead modal: close it
     // as soon as the state says IDLE instead of drawing "00:00".
@@ -90,7 +98,13 @@ Item {
 
   function close() {
     root.opened = false
+    root.actionFailed = false
     countdownTimer.stop()
+    // A stale COUNTDOWN here made the next summon close on its first poll
+    // (status === COUNTDOWN, next ACTIVE) and left a dead 00:00 window open
+    // in the mirror case. Every closed overlay starts from a clean slate.
+    root.status = "IDLE"
+    root.loaded = false
   }
 
   function toggle() {
@@ -104,14 +118,29 @@ Item {
   // marks a daemon started here as widget-managed, so it disarms if the plugin
   // is disabled instead of firing with no overlay to cancel from.
   function send(command) {
+    if (actionProc.running) {
+      var q = root.pendingCommands.slice()
+      q.push(command)
+      root.pendingCommands = q
+      return
+    }
+    runCommand(command)
+  }
+
+  function runCommand(command) {
+    root.actionFailed = false
     actionProc.command = ["bash", "-c",
       "SHUTDOWN_TIMER_UI=1 bash '" + controlPath + "' send '" + command + "' 2>/dev/null || " +
-      "{ mkdir -p '" + stateDir + "' && echo '" + command + "' > '" + stateDir + "/control'; }"]
+      "{ d='" + stateDir + "/control.d'; mkdir -p \"$d\" && t=$(mktemp '" + stateDir + "/.control.XXXXXX') && " +
+      "printf '%s\\n' '" + command + "' > \"$t\" && mv -f \"$t\" \"$d/$(date +%s%N)-$$-${RANDOM}\"; }"]
     actionProc.running = true
   }
 
   function cancel() { send("cancel") }
-  function snooze(mins) { send("snooze:" + String(mins === undefined ? 5 : mins)) }
+  function snooze(mins) {
+    if (mins === undefined) mins = root.snoozeMinutes
+    send("snooze:" + String(mins))
+  }
 
   // ---------- read state.json ----------
   function refresh() {
@@ -199,7 +228,20 @@ Item {
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
-      console.log("shutdown-timer overlay: action rc=" + exitCode)
+      if (root.pendingCommands.length > 0) {
+        var q = root.pendingCommands.slice()
+        var next = q.shift()
+        root.pendingCommands = q
+        root.runCommand(next)
+        return
+      }
+      // A cancel whose write failed must not look like it landed: keep the
+      // overlay up instead of closing over a timer that will still fire.
+      if (exitCode !== 0) {
+        root.actionFailed = true
+        console.log("shutdown-timer overlay: action failed rc=" + exitCode)
+        return
+      }
       root.close()
     }
   }
@@ -224,7 +266,7 @@ Item {
       Keys.onPressed: function(event) {
         if (!root.opened) return
         if (event.key === Qt.Key_Escape) { root.cancel(); event.accepted = true }
-        else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.snooze(5); event.accepted = true }
+        else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.snooze(root.snoozeMinutes); event.accepted = true }
       }
     }
 
@@ -379,13 +421,13 @@ Item {
 
           Key {
             width: Math.max(Style.space(120), parent.width * 0.3)
-            text: root.tr("overlay.snooze")
+            text: root.tr("overlay.snooze", [String(root.snoozeMinutes)])
             role: "ghost"
             ink: root.foreground
             accentColor: root.accent
             surface: root.popupBg
             fontSize: Style.font.bodySmall
-            onClicked: root.snooze(5)
+            onClicked: root.snooze(root.snoozeMinutes)
           }
         }
 

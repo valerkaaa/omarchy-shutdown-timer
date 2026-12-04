@@ -29,6 +29,7 @@ FADE_VOLUME="$STATE_DIR/fade.volume"
 HISTORY_FILE="$STATE_DIR/history.tsv"
 SCHEDULES_FILE="$STATE_DIR/schedules.tsv"
 CONTROL_FILE="$STATE_DIR/control"
+CONTROL_DIR="$STATE_DIR/control.d"
 FIFO="$STATE_DIR/wake"
 PID_FILE="$STATE_DIR/daemon.pid"
 LOCK_FILE="$STATE_DIR/daemon.lock"
@@ -87,7 +88,16 @@ disarm_now() {
   pending_kind=""
   restore_fade
   close_overlay
-  set_state "IDLE" "" 0 0 "" 0 0 ""
+  # A disarm that never reached the disk is not a disarm. Retry briefly: a
+  # transient full/read-only state dir must not leave ACTIVE behind for the
+  # next install to restore and fire.
+  local i
+  for i in $(seq 1 25); do
+    set_state "IDLE" "" 0 0 "" 0 0 "" && return 0
+    sleep 0.2
+  done
+  log "could not persist IDLE while disarming — state on disk is still armed"
+  return 1
 }
 
 OMARCHY_BIN="${OMARCHY_PATH:-/usr/share/omarchy}"
@@ -169,7 +179,13 @@ resolve_lang() {
 # Service.qml already enforce on their side.
 num_setting() { # key default min max
   local v; v=$(settings_field "$1" "$2")
-  [[ "$v" =~ ^-?[0-9]+$ ]] || v="$2"
+  if [[ "$v" =~ ^-?[0-9]+$ ]]; then
+    # 10#: a leading zero is decimal, and a negative value must still be
+    # clamped by min (snoozeLimit -5 -> 0), not replaced by the default.
+    if [[ "$v" == -* ]]; then v=$((-10#${v#-})); else v=$((10#$v)); fi
+  else
+    v="$2"
+  fi
   (( v < $3 )) && v=$3
   (( v > $4 )) && v=$4
   printf '%s' "$v"
@@ -280,7 +296,7 @@ run_webhook() {
     printf 'data = "%s"\n' "$esc_body"
     printf 'header = "Content-Type: application/json"\n'
     printf 'request = "POST"\nmax-time = 5\nsilent\noutput = "/dev/null"\n'
-  } | curl -K - >>"$LOG_FILE" 2>&1 &
+  } | curl -K - >>"$LOG_FILE" 2>&1 200>&- &
   log "webhook sent for $1"
 }
 
@@ -349,20 +365,29 @@ read_state() {
 
 state_line=""
 write_state() {
-  local line
+  local line r
   # The figure the UI reads is never negative, even while a watched process
   # holds the timer past its deadline.
   (( time_left < 0 )) && time_left=0
   schedule_count          # sets SCHEDULE_N (no subshell)
   dnd_state               # sets DND_STATE
+  # `reason` is free text from process/inhibitor names; without escaping one
+  # double quote makes state.json unparseable and the widget freezes silently.
+  r="$reason"
+  r="${r//\\/\\\\}"; r="${r//\"/\\\"}"
+  r="${r//$'\n'/ }"; r="${r//$'\r'/ }"; r="${r//$'\t'/ }"
   printf -v line '{"status":"%s","action":"%s","timeLeft":%d,"targetTime":%d,"mode":"%s","startTime":%d,"snoozeCount":%d,"reason":"%s","scheduleCount":%d,"dnd":%s,"pid":%d}' \
-    "$status" "$action" "$time_left" "$target_time" "$mode" "$start_time" "$snooze_count" "$reason" \
+    "$status" "$action" "$time_left" "$target_time" "$mode" "$start_time" "$snooze_count" "$r" \
     "$SCHEDULE_N" "$DND_STATE" "$$"
   [[ "$line" == "$state_line" && -f "$STATE_FILE" ]] && return 0
   # The cache describes what is committed, not what was attempted: if the
   # temp write or the rename fails, a retry must write again instead of
   # matching state_line and reporting a success that never reached the disk.
-  if ! printf '%s\n' "$line" > "$STATE_FILE.tmp"; then
+  # A planted symlink at the fixed temp path must not redirect the write into
+  # another file; `set -C` refuses to write through an existing path.
+  [[ -d "$STATE_FILE.tmp" ]] && return 1
+  rm -f "$STATE_FILE.tmp" 2>/dev/null
+  if ! ( set -C; printf '%s\n' "$line" > "$STATE_FILE.tmp" ); then
     return 1
   fi
   if ! mv -f "$STATE_FILE.tmp" "$STATE_FILE"; then
@@ -412,7 +437,9 @@ write_pending() {
   printf -v line "%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s" \
     "$pending_kind" "$pending_status" "$pending_action" "$pending_time_left" "$pending_target" \
     "$pending_mode" "$pending_start" "$pending_snooze" "$pending_history"
-  if ! printf '%s\n' "$line" > "$PENDING_FILE.tmp"; then return 1; fi
+  [[ -d "$PENDING_FILE.tmp" ]] && return 1
+  rm -f "$PENDING_FILE.tmp" 2>/dev/null
+  if ! ( set -C; printf '%s\n' "$line" > "$PENDING_FILE.tmp" ); then return 1; fi
   mv -f "$PENDING_FILE.tmp" "$PENDING_FILE"
 }
 
@@ -449,6 +476,21 @@ apply_pending_request() { # [retry]
        "$pending_mode" "$pending_start" "$pending_snooze" ""; then
     return 1
   fi
+  # A request that arrives with a deadline already in the past gets the same
+  # visible window as an overdue ACTIVE restored at startup. Applying the raw
+  # past target would fire ~1 s after a restart, with no overlay, no
+  # notification and no state ever showing an armed timer.
+  if [[ "$pending_status" == "ACTIVE" && "$pending_target" -le "$EPOCHSECONDS" ]]; then
+    local wnow=$EPOCHSECONDS
+    if ! set_state "COUNTDOWN" "$pending_action" "$overlay_seconds" \
+         "$((wnow + overlay_seconds))" "$pending_mode" "$wnow" "$pending_snooze" ""; then
+      # Keep the request: the hold stays and the window is retried next tick.
+      return 1
+    fi
+    announced_countdown=true
+    summon_overlay
+    log "pending $pending_kind arrived overdue — ${overlay_seconds}s window"
+  fi
   # The replacement state is committed; only now may the request be dropped.
   clear_pending_file
   local kind="$pending_kind" hist="$pending_history"
@@ -469,7 +511,15 @@ request_state() { # kind status action left target mode start snooze history
   pending_target="$5"; pending_mode="$6"; pending_start="$7"; pending_snooze="$8"
   pending_history="${9:-}"
   if ! write_pending; then
-    log "could not persist the pending '$1' request — holding it in memory"
+    # The journal could not be written. If the state itself commits, the
+    # request is still durable; only when BOTH writes fail is the command
+    # unsaved. In that case the caller must keep the queued command until it
+    # can be retried: a hold that exists only in this process dies with it,
+    # and a replacement daemon would recover and fire the old timer.
+    if apply_pending_request; then return 0; fi
+    command_ok=0
+    log "could not persist the pending '$1' request or the state — keeping the command for retry"
+    return 1
   fi
   if apply_pending_request; then return 0; fi
   log "user request '$1' could not be persisted — the timer is inhibited until it can"
@@ -480,7 +530,11 @@ request_state() { # kind status action left target mode start snooze history
 
 append_history() { # outcome action
   printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$HISTORY_FILE"
-  tail -n 50 "$HISTORY_FILE" > "$HISTORY_FILE.tmp" 2>/dev/null && mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+  [[ -d "$HISTORY_FILE.tmp" ]] && return 0
+  rm -f "$HISTORY_FILE.tmp" 2>/dev/null
+  if ( set -C; tail -n 50 "$HISTORY_FILE" > "$HISTORY_FILE.tmp" ) 2>/dev/null; then
+    mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+  fi
 }
 
 # ---------- schedules ----------
@@ -495,6 +549,7 @@ schedule_count() {
 
 days_match() { # days-spec ; true if today matches
   local spec="$1" today
+  [[ "$spec" == "once" ]] && return 0
   today=$(date +%u)   # 1=Mon .. 7=Sun
   local d
   for d in ${spec//,/ }; do [[ "$d" == "$today" ]] && return 0; done
@@ -504,19 +559,31 @@ days_match() { # days-spec ; true if today matches
 check_schedules() {
   [[ -f "$SCHEDULES_FILE" ]] || return 0
   [[ "$status" == "IDLE" ]] || return 0
-  local now_hm today line id hm days act last fired_any=false
-  now_hm=$(date +%H:%M); today=$(date +%F)
+  local now today line id hm days act last fired_any=false target hh mm
+  now=$EPOCHSECONDS
+  today=$(date +%F)
   while IFS=$'\t' read -r id hm days act last; do
     [[ -n "$id" ]] || continue
-    [[ "$hm" == "$now_hm" ]] || continue
+    # Accept 8:30 as well as 08:30: older rows and hand edits may use a single
+    # digit hour, which never matches the zero-padded `date +%H:%M`.
+    [[ "$hm" =~ ^([0-9]{1,2}):([0-9]{1,2})$ ]] || continue
+    hh=$((10#${BASH_REMATCH[1]})); mm=$((10#${BASH_REMATCH[2]}))
+    (( hh <= 23 && mm <= 59 )) || continue
+    target=$(date -d "today $(printf '%02d:%02d' "$hh" "$mm")" +%s 2>/dev/null) || continue
+    # Catch up for two minutes after the minute: the first IDLE check after a
+    # start, a disable or a countdown can be up to 30 s late, and a schedule
+    # due in the first half-minute of a run used to be skipped for the day.
+    (( now >= target && now - target <= 120 )) || continue
     [[ "$last" == "$today" ]] && continue
     days_match "$days" || continue
     fired_any=true
     # The stamp is the occurrence's only record. Arm the countdown only after
     # it is committed: a failed write would leave the occurrence unmarked and
     # the next IDLE tick would re-arm it after the first countdown is consumed.
-    if ! awk -F'\t' -v id="$id" -v today="$today" 'BEGIN{OFS="\t"} $1==id{$5=today} {print}' \
-         "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp"; then
+    [[ -d "$SCHEDULES_FILE.tmp" ]] && { log "schedule $id not armed: could not write the last-fired stamp"; continue; }
+    rm -f "$SCHEDULES_FILE.tmp" 2>/dev/null
+    if ! ( set -C; awk -F'\t' -v id="$id" -v today="$today" 'BEGIN{OFS="\t"} $1==id{$5=today} {print}' \
+         "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" ); then
       log "schedule $id not armed: could not write the last-fired stamp"
       continue
     fi
@@ -528,6 +595,18 @@ check_schedules() {
     if set_state "COUNTDOWN_SCHED" "$act" "$overlay_seconds" "$((now + overlay_seconds))" "schedule" "$now" 0 ""; then
       append_history "scheduled" "$act"
       log "schedule $id fired ($hm $days $act)"
+      # `once` is a single occurrence, not a weekly weekday: drop the row after
+      # it has fired (the stamp already prevents a second fire if this fails).
+      if [[ "$days" == "once" ]]; then
+        [[ -d "$SCHEDULES_FILE.tmp" ]] || rm -f "$SCHEDULES_FILE.tmp" 2>/dev/null
+        if [[ ! -d "$SCHEDULES_FILE.tmp" ]] \
+           && ( set -C; awk -F'\t' -v id="$id" '$1 != id {print}' "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" ) \
+           && mv -f "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
+          log "schedule $id removed (once)"
+        else
+          log "schedule $id fired but could not be removed"
+        fi
+      fi
     else
       # The stamp stands: the occurrence is consumed even if the countdown
       # could not be persisted. At-most-once beats a second firing.
@@ -565,12 +644,26 @@ battery_guard_should_swap() { # action → prints "suspend" if guard flips it
 inhibitors_holding() { # prints reason if another process blocks sleep:shutdown
   [[ "$(settings_field waitForInhibitors false)" == "true" ]] || return 1
   command -v systemd-inhibit >/dev/null || return 1
-  local line
+  local line i n what why
+  local -a f
   while IFS= read -r line; do
-    [[ "$line" == *"sleep:shutdown"* || "$line" == *"shutdown:sleep"* ]] || continue
-    [[ "$line" == *"daemon.sh"* ]] && continue
-    [[ "$line" == *"shutdown-timer"* ]] && continue
-    printf '%s' "$(echo "$line" | awk -F'  +' '{print $3}' | cut -c1-60)"
+    [[ "$line" == *"shutdown-timer"* || "$line" == *"daemon.sh"* ]] && continue
+    # Columns: WHO UID USER PID COMM WHAT WHY MODE. WHAT is a colon-separated
+    # verb list, WHY may contain spaces and MODE is the last word. A fixed
+    # field index printed the USER column ("inhibited: root") instead.
+    read -r -a f <<< "$line"
+    n=${#f[@]}
+    what=""; why=""
+    for ((i = 5; i < n - 1; i++)); do
+      if [[ "${f[i]}" =~ ^(sleep|shutdown|idle|delay)(:(sleep|shutdown|idle|delay))*$ ]]; then
+        what="${f[i]}"
+        why="${f[*]:i+1:n-i-2}"
+        break
+      fi
+    done
+    [[ -n "$what" ]] || continue
+    [[ ":$what:" == *":sleep:"* || ":$what:" == *":shutdown:"* ]] || continue
+    printf '%s' "${why:-inhibitor} ($what)" | cut -c1-60
     return 0
   done < <(systemd-inhibit --list --no-pager 2>/dev/null)
   return 1
@@ -582,9 +675,9 @@ send_notification() { # urgency title body
   [[ "$quiet" == "true" ]] && return 0
   [[ "$(dnd_state)" == "true" && "$1" != "critical" ]] && return 0
   if [[ -x "$NOTIFY_SEND" ]]; then
-    "$NOTIFY_SEND" -u "$1" "$2" "$3" >>"$LOG_FILE" 2>&1 || true
+    "$NOTIFY_SEND" -u "$1" "$2" "$3" >>"$LOG_FILE" 2>&1 200>&- || true
   elif command -v notify-send >/dev/null; then
-    notify-send -u "$1" "$2" "$3" >>"$LOG_FILE" 2>&1 || true
+    notify-send -u "$1" "$2" "$3" >>"$LOG_FILE" 2>&1 200>&- || true
   fi
 }
 
@@ -592,33 +685,33 @@ do_action() {
   local act="$1" override="$ACTION_OVERRIDE"
   [[ -s "$OVERRIDE_FILE" ]] && override="$(<"$OVERRIDE_FILE")"
   if [[ -n "$override" ]]; then
-    $override "$act" >>"$LOG_FILE" 2>&1 || true
+    $override "$act" >>"$LOG_FILE" 2>&1 200>&- || true
     log "action $act executed via override: $override"
     return 0
   fi
   case "$act" in
-    poweroff)  omarchy system shutdown 2>/dev/null || systemctl poweroff ;;
-    reboot)    omarchy system reboot   2>/dev/null || systemctl reboot ;;
+    poweroff)  omarchy system shutdown 200>&- 2>/dev/null || systemctl poweroff 200>&- ;;
+    reboot)    omarchy system reboot   200>&- 2>/dev/null || systemctl reboot 200>&- ;;
     # suspend/hibernate have a real failure mode (no resume device, no
     # logind seat): without a log line the timer just goes IDLE and nothing
     # appears to have happened at all.
-    suspend)   systemctl suspend 2>/dev/null || omarchy system suspend 2>/dev/null \
+    suspend)   systemctl suspend 200>&- 2>/dev/null || omarchy system suspend 200>&- 2>/dev/null \
                  || log "suspend failed (no method worked)" ;;
-    hibernate) systemctl hibernate 2>/dev/null || omarchy system hibernate 2>/dev/null \
+    hibernate) systemctl hibernate 200>&- 2>/dev/null || omarchy system hibernate 200>&- 2>/dev/null \
                  || log "hibernate failed (is a resume device configured?)" ;;
-    lock)      omarchy system lock 2>/dev/null || omarchy-lock-screen 2>/dev/null || true ;;
+    lock)      omarchy system lock 200>&- 2>/dev/null || omarchy-lock-screen 200>&- 2>/dev/null || true ;;
   esac
 }
 
 summon_overlay() {
   if command -v omarchy-shell >/dev/null; then
-    omarchy-shell honor.shutdown-timer:overlay show >>"$LOG_FILE" 2>&1 || true
+    omarchy-shell honor.shutdown-timer:overlay show >>"$LOG_FILE" 2>&1 200>&- || true
   fi
 }
 
 close_overlay() {
   if command -v omarchy-shell >/dev/null; then
-    omarchy-shell honor.shutdown-timer:overlay hide >>"$LOG_FILE" 2>&1 || true
+    omarchy-shell honor.shutdown-timer:overlay hide >>"$LOG_FILE" 2>&1 200>&- || true
   fi
 }
 
@@ -632,7 +725,7 @@ announced_countdown=false
 # checks again: without this a hand-written `set:abc:poweroff` makes bash
 # evaluate `$((abc * 60))`, which under `set -u` kills the daemon outright.
 valid_action() { case "$1" in poweroff|reboot|suspend|hibernate|lock) return 0 ;; *) return 1 ;; esac; }
-valid_minutes() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 1440 )); }
+valid_minutes() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 1440 )); }
 
 arm_timer() { # seconds action mode snoozeCount [history]
   local secs="$1" act="$2" m="$3" sc="${4:-0}" hist="${5:-}"
@@ -640,9 +733,21 @@ arm_timer() { # seconds action mode snoozeCount [history]
   request_state "set" "ACTIVE" "$act" "$secs" "$((now + secs))" "$m" "$now" "$sc" "$hist"
 }
 
-process_command() {
-  local cmd="$1"
+# The pending record is the newest intent. Derived commands (snooze, pause,
+# reset, resume) must build on it, not on the state.json it supersedes;
+# otherwise a pending set is silently replaced by arithmetic over the old
+# deadline (a snooze computed from 120 s instead of the pending 30 s).
+load_view() {
   read_state
+  [[ -n "$pending_kind" ]] || return 0
+  status="$pending_status"; action="$pending_action"; time_left="$pending_time_left"
+  target_time="$pending_target"; mode="$pending_mode"; start_time="$pending_start"
+  snooze_count="$pending_snooze"
+}
+
+process_command_impl() {
+  local cmd="$1"
+  load_view
   case "$cmd" in
     set:*)
       local rest="${cmd#set:}"
@@ -656,7 +761,7 @@ process_command() {
         log "rejected set: unknown action '$act'"
         return 0
       fi
-      arm_timer $((mins * 60)) "$act" "relative" 0 "set|$act"
+      arm_timer $((10#$mins * 60)) "$act" "relative" 0 "set|$act"
       ;;
     set-secs:*)
       # Seconds exist for the short end of the range: 30 s, 1:30, 90 s. The
@@ -664,7 +769,7 @@ process_command() {
       local rest="${cmd#set-secs:}"
       local secs="${rest%%:*}" act="${rest#*:}"
       [[ "$act" == "$rest" ]] && act="poweroff"
-      if ! [[ "$secs" =~ ^[0-9]+$ ]] || (( secs < 5 || secs > 86400 )); then
+      if ! [[ "$secs" =~ ^[0-9]+$ ]] || (( 10#$secs < 5 || 10#$secs > 86400 )); then
         log "rejected set-secs: '$secs' is not 5..86400 seconds"
         return 0
       fi
@@ -672,7 +777,7 @@ process_command() {
         log "rejected set-secs: unknown action '$act'"
         return 0
       fi
-      arm_timer "$secs" "$act" "relative" 0 "set|$act"
+      arm_timer "$((10#$secs))" "$act" "relative" 0 "set|$act"
       ;;
     set-abs:*)
       # HH:MM carries its own colon, so split in two steps: the time is the
@@ -693,6 +798,7 @@ process_command() {
         log "rejected set-abs: unknown action '$act'"
         return 0
       fi
+      printf -v hm '%02d:%02d' "$((10#$hh))" "$((10#$mm))"
       local now target
       now=$EPOCHSECONDS
       target=$(date -d "today $hm" +%s 2>/dev/null || echo $((now + 3600)))
@@ -700,7 +806,7 @@ process_command() {
       arm_timer $((target - now)) "$act" "absolute" 0 "set-at|$act"
       ;;
     cancel)
-      read_state
+      load_view
       if [[ "$status" == "IDLE" && -z "$pending_kind" ]]; then
         restore_fade
         close_overlay
@@ -713,20 +819,29 @@ process_command() {
       request_state "cancel" "IDLE" "" 0 0 "" 0 0 "cancelled|$action"
       ;;
     reset)
-      read_state
+      load_view
       local now orig
       now=$EPOCHSECONDS
-      if [[ "$mode" == "absolute" ]]; then orig=$time_left; else orig=$((target_time - start_time)); fi
+      if [[ "$status" == "PAUSED" ]]; then
+        # A paused timer carries targetTime 0 by design; the frozen remainder
+        # is timeLeft, not targetTime - startTime.
+        orig=$time_left
+      elif [[ "$mode" == "absolute" ]]; then
+        orig=$time_left
+      else
+        orig=$((target_time - start_time))
+      fi
       (( orig <= 0 )) && orig=1800
       arm_timer "$orig" "${action:-poweroff}" "${mode:-relative}" 0 "reset|${action:-poweroff}"
       ;;
     snooze:*)
-      read_state
+      load_view
       local mins="${cmd#snooze:}"
-      if [[ ! "$mins" =~ ^[0-9]+$ ]] || (( mins < 1 || mins > 1440 )); then
+      if [[ ! "$mins" =~ ^[0-9]+$ ]] || (( 10#$mins < 1 || 10#$mins > 1440 )); then
         log "rejected snooze: '$mins' is not a minute count"
         return 0
       fi
+      mins=$((10#$mins))
       if [[ "$status" == "ACTIVE" || "$status" == "COUNTDOWN" || "$status" == "COUNTDOWN_SCHED" ]]; then
         if (( snooze_count >= snooze_limit )); then log "snooze refused (limit $snooze_limit)"; return 0; fi
         local now new_target new_left
@@ -739,7 +854,7 @@ process_command() {
       fi
       ;;
     pause)
-      read_state
+      load_view
       if [[ "$status" == "ACTIVE" || "$status" == "COUNTDOWN" || "$status" == "COUNTDOWN_SCHED" ]]; then
         local now frozen
         now=$EPOCHSECONDS
@@ -751,7 +866,7 @@ process_command() {
       fi
       ;;
     resume)
-      read_state
+      load_view
       if [[ "$status" == "PAUSED" ]]; then
         local now; now=$EPOCHSECONDS
         # Resuming is a state change like any other: the old paused state may
@@ -788,6 +903,7 @@ process_command() {
         log "rejected schedule-add: unknown action '$act'"
         return 0
       fi
+      printf -v hm '%02d:%02d' "$((10#$hh))" "$((10#$mm))"
       printf '%s\t%s\t%s\t%s\t-\n' "$id" "$hm" "$days" "$act" >> "$SCHEDULES_FILE"
       log "schedule added: $id $hm $days $act"
       ;;
@@ -811,14 +927,71 @@ process_command() {
   esac
 }
 
-drain_control() {
-  [[ -f "$CONTROL_FILE" ]] || return 0
+run_control_file() { # file
   local cmd
-  while IFS= read -r cmd; do
+  while IFS= read -r cmd || [[ -n "$cmd" ]]; do
     cmd="${cmd%$'\r'}"
-    [[ -n "$cmd" ]] && process_command "$cmd"
-  done < "$CONTROL_FILE"
-  rm -f "$CONTROL_FILE"
+    [[ -n "$cmd" ]] || continue
+    # A command whose mutating request reached neither the pending journal nor
+    # the state is NOT consumed: stop before the next line and let the caller
+    # keep the file. process_command returns 1 only for that case; every other
+    # outcome (a refused snooze, an unknown command) is final.
+    if ! process_command "$cmd"; then
+      log "keeping the control command for retry: $cmd"
+      return 1
+    fi
+  done < "$1"
+  return 0
+}
+
+# process_command_impl is the state machine; the wrapper turns a request that
+# could not be persisted (command_ok=0) into a failed command even when the
+# branch itself returned 0. The caller uses that to retain the queue file.
+process_command() {
+  command_ok=1
+  process_command_impl "$@"
+  local rc=$?
+  (( command_ok )) || return 1
+  return $rc
+}
+
+drain_control() {
+  # Commands are published one-file-per-command in control.d (a unique name,
+  # moved in atomically); the old single `control` path is still read for
+  # external scripts. A single filename is one slot: two writers racing it lost
+  # all but the last command. Claiming a file by rename and then reading it
+  # means a command that lands mid-drain waits for the next tick.
+  #
+  # A file is removed only when its command was consumed (persisted journal or
+  # committed state). If both writes failed, the file goes back to the queue:
+  # the in-memory hold protects this process, and the retained command is what
+  # protects a replacement daemon.
+  local f batch="$CONTROL_FILE.processing"
+  if [[ -f "$batch" ]]; then
+    if run_control_file "$batch"; then
+      rm -f "$batch"
+    else
+      log "control queue kept for retry: $batch"
+    fi
+  fi
+  if [[ ! -f "$batch" && -f "$CONTROL_FILE" ]] && mv -f "$CONTROL_FILE" "$batch" 2>/dev/null; then
+    if run_control_file "$batch"; then
+      rm -f "$batch"
+    else
+      log "control queue kept for retry: $batch"
+    fi
+  fi
+  [[ -d "$CONTROL_DIR" ]] || return 0
+  for f in "$CONTROL_DIR"/*; do
+    [[ -f "$f" ]] || continue
+    mv -f "$f" "$f.processing" 2>/dev/null || continue
+    if run_control_file "$f.processing"; then
+      rm -f "$f.processing"
+    else
+      mv -f "$f.processing" "$f" 2>/dev/null || true
+      log "control queue kept for retry: $f"
+    fi
+  done
 }
 
 # The last thing between the guards and the power action. The guards above take
@@ -875,13 +1048,13 @@ log "daemon start (pid $$, status=$status)"
 # are removed by hand because the cleanup trap below is not installed yet.
 if plugin_removed; then
   log "plugin directory is gone ($PLUGIN_DIR) — refusing to arm anything"
-  set_state "IDLE" "" 0 0 "" 0 0 ""
+  disarm_now
   rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
   exit 0
 fi
 if plugin_disabled; then
   log "plugin $PLUGIN_ID is disabled in $SHELL_CONFIG — refusing to arm anything"
-  set_state "IDLE" "" 0 0 "" 0 0 ""
+  disarm_now
   rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
   exit 0
 fi
@@ -900,15 +1073,40 @@ case "$status" in
       summon_overlay
     fi
     ;;
-  PAUSED|COUNTDOWN|COUNTDOWN_SCHED)
-    log "restored $status"
+  PAUSED)
+    log "restored PAUSED"
+    ;;
+  COUNTDOWN|COUNTDOWN_SCHED)
+    if (( target_time <= now )); then
+      # The deadline passed while nothing was running: the same visible window
+      # an expired ACTIVE gets. Firing 0.7 s after boot into a black screen is
+      # exactly what the overlay exists to prevent.
+      set_state "COUNTDOWN" "$action" "$overlay_seconds" "$((now + overlay_seconds))" "$mode" "$now" "$snooze_count" ""
+      announced_countdown=true
+      log "restored expired $status as COUNTDOWN (${overlay_seconds}s window)"
+      summon_overlay
+    else
+      # A live countdown was running when the daemon died: put its overlay back
+      # instead of counting down invisibly.
+      announced_countdown=true
+      log "restored $status, $((target_time - now))s left"
+      summon_overlay
+    fi
     ;;
   *) set_state "IDLE" "" 0 0 "" 0 0 "" ;;
 esac
 
 cleanup() {
   read_state
-  if [[ "$status" == "IDLE" ]]; then
+  if plugin_removed || plugin_disabled; then
+    # Removal/disable must not leave an armed state behind even if the disarm
+    # in the loop could not write; try again on the way out and say so.
+    local i
+    for i in $(seq 1 10); do
+      set_state "IDLE" "" 0 0 "" 0 0 "" && { status="IDLE"; break; }
+      sleep 0.2
+    done
+  elif [[ "$status" == "IDLE" ]]; then
     set_state "IDLE" "" 0 0 "" 0 0 ""
   fi
   rm -f "$PID_FILE" "$FINGERPRINT_FILE" "$MODE_FILE" 2>/dev/null || true
@@ -988,6 +1186,11 @@ while true; do
 
   now=$EPOCHSECONDS
   loop_gap=$((now - last_tick)); last_tick=$now
+
+  # Schedules are due by wall-clock, not by the daemon's sleep: check them on
+  # every tick (they only arm from IDLE) so a due minute is not skipped because
+  # the first IDLE check after a start happened 30 s late.
+  check_schedules
 
   case "$status" in
     ACTIVE)
@@ -1122,7 +1325,6 @@ while true; do
       fi
       ;;
     IDLE)
-      check_schedules
       write_state
       ;;
   esac

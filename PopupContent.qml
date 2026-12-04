@@ -136,7 +136,7 @@ Column {
   function submitBoxes() {
     var mm = parseInt(mmField.text, 10)
     var ss = parseInt(ssField.text, 10)
-    if (isNaN(mm)) mm = Math.round(host.customMinutes)
+    if (isNaN(mm)) mm = 0
     if (isNaN(ss)) ss = 0
     var secs = mm * 60 + ss
     if (secs < 5) return

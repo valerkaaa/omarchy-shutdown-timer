@@ -89,11 +89,11 @@ different in yours — the layout is the same.*
 One page, top to bottom, no tabs: **the action** (shut down, reboot, suspend,
 hibernate), **the dial** with the six presets around it, **the exact boxes**
 for minutes and seconds, **repeat** (once, daily, weekdays, weekends) with a
-one-click *add schedule*, four **guards** (don't act on battery, quiet, wait
-for downloads, dry run) and **the history** of the last runs.
+one-click *add schedule*, guards for battery, quiet and inhibitors, and **the
+history** of the last runs. Ambient fade and dry run sit in *Advanced*.
 
-Right-click the mark cancels a running timer; inside the popup the arrows and
-`Enter` do the same work as the mouse.
+Hold the mark for half a second to cancel a running timer; inside the popup the
+arrows and `Enter` do the same work as the mouse.
 
 ## Screenshots
 
@@ -192,16 +192,17 @@ finds its history. Delete it by hand for a full reset.
 
 ### Dependencies
 
-Nothing beyond a stock Omarchy: `bash`, `jq`-free parsing, `systemd-inhibit` and
-`upower` used opportunistically — the daemon runs without either. The overlay
+Nothing beyond a stock Omarchy: `bash`, `jq`-free parsing, and the system's
+`systemctl` (or `omarchy system`) for the power action. `systemd-inhibit`,
+`upower`, `brightnessctl` and `wpctl` are used opportunistically — the daemon
+runs without them. `curl` is needed only when you set `webhookUrl`. The overlay
 uses the shell's own `qs.Ui` components.
 
 ## Usage
 
 Click the mark to open the popup, pick an action and a time, launch.
 
-- **Left click** — the popup. **Right click** — cancel a running timer, or
-  refresh when idle.
+- **Left click** — the popup. **Hold the mark** — cancel a running timer.
 - **In the popup**: arrows move the cursor, `Enter` activates, `Esc` closes.
   Before the first arrow press, `Enter` launches the timer straight away.
 - **In the overlay**: `Esc` / Отмена cancels, `Enter` / +5 postpones.
@@ -230,7 +231,7 @@ cd ~/.config/omarchy/plugins/honor.shutdown-timer
 | `status [--json]` | state, action, time left |
 | `pause` · `resume` | stop and restart the countdown |
 | `snooze <min>` | add minutes to a running timer |
-| `cancel` · `reset` | drop the timer, or drop it and clear the action |
+| `cancel` · `reset` | drop the timer, or restart it at its original duration |
 | `schedule add\|list\|remove` | repeating timers |
 | `history` | the last runs and their outcome |
 | `override echo\|off` | the dry-run switch |
@@ -250,6 +251,10 @@ cd ~/.config/omarchy/plugins/honor.shutdown-timer
 | `batteryGuard` | `false` | Do not run the action on low battery. |
 | `batteryThreshold` | `20` | Low-battery threshold, percent. |
 | `waitForInhibitors` | `false` | Wait until inhibitors clear before firing. |
+| `waitForProcesses` | `` | Wait while a process whose name matches this list is running (comma-separated). |
+| `ambientFade` | `false` | Dim the screen and lower the volume before the action. |
+| `fadeMinutes` | `3` | How long before the deadline the ambient fade starts. |
+| `webhookUrl` | `` | Optional http(s) URL; after the action fires, POST a small JSON body. |
 | `reducedMotion` | `false` | Static icon, no progress-bar easing. |
 
 The **dry run** switch is not a setting but a file (`<state>/action-override`):
@@ -308,8 +313,10 @@ doorstep:
   settings are validated and clamped to their documented range, every state
   field falls back to a safe default, and junk lines in the schedule file are
   skipped. Covered by `tests/test_state_files.sh`.
-- No network access, no `eval`, no `curl | bash`: the plugin is the files it
-  ships plus `bash`.
+- No network access by default and no `eval` / `curl | bash`: the plugin is the
+  files it ships plus `bash`. If you set `webhookUrl`, the daemon makes one
+  outbound POST with `curl` after the action fires (5 s cap, URL validated,
+  body built from a fixed action name); with no URL nothing leaves the machine.
 
 ## Debug IPC
 
@@ -338,9 +345,11 @@ Most of it runs without a live shell, so it works over SSH.
 ## Safety
 
 - A new timer always overwrites the previous one — no confirmation dialog.
-- Every path that executes a power action goes through the claim file: the
-  daemon only runs the action when it wrote `COUNTDOWN` and the claim is still
-  fresh, so a cancel that lands in the same second wins.
+- Every path that executes a power action goes through two checks: the daemon
+  writes the consumed `IDLE` state to disk first, and a final gate re-reads the
+  control channel and `state.json` immediately before dispatch. A cancel, a
+  pause or a re-armed timer that arrives before that read wins; after the
+  consumed state is committed the one-shot is spent, by design.
 - To test without powering off: wait for `COUNTDOWN`, then cancel and check
   `state.json` is back at `IDLE` — or flip the dry-run switch (*Advanced → Dry
   run*) and let the timer actually reach zero.

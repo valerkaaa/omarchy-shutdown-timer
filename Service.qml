@@ -10,11 +10,16 @@ Item {
 
   property var settings: ({})
   property bool notifyInstance: true
+  // Quickshell's Process ignores a new command while it is running, so a burst
+  // (wheel notches, pause then cancel) used to keep only the first one. Every
+  // command is queued and started in order when the previous process exits.
+  property var pendingCommands: []
 
   // ---------- state ----------
   property bool loaded: false
   property bool ok: true
   property string error: ""
+  property var lastEnsureAt: 0
   property string status: "IDLE"       // IDLE | ACTIVE | COUNTDOWN | COUNTDOWN_SCHED | PAUSED
   property string action: ""
   property int timeLeft: 0
@@ -158,16 +163,22 @@ Item {
         pendingPayload = ""
       }
     }
-    onExited: {
+    onExited: function(exitCode) {
+      // A settings write that failed (read-only/full state dir) must not be
+      // dropped silently: the daemon would keep the old language and timings.
+      if (exitCode !== 0) dirty = true
       if (dirty) { dirty = false; root.startSettingsWrite() }
     }
   }
 
   function startSettingsWrite() {
+    // `cat` copies the JSON from stdin; no shell interpolation of the payload
+    // and no fixed temp name (a planted symlink at settings.json.tmp used to
+    // redirect the write). The rename is the commit.
     writeSettingsProc.command = ["bash", "-c",
-      "umask 077 && mkdir -p '" + stateDir + "' && IFS= read -r payload"
-      + " && printf '%s\\n' \"$payload\" > '" + stateDir + "/settings.json.tmp'"
-      + " && mv -f '" + stateDir + "/settings.json.tmp' '" + stateDir + "/settings.json'"]
+      "umask 077 && mkdir -p '" + stateDir + "' && t=$(mktemp '" + stateDir + "/settings.json.XXXXXX')"
+      + " && { cat > \"$t\" && mv -f \"$t\" '" + stateDir + "/settings.json'; }"
+      + " || { rm -f \"$t\"; exit 1; }"]
     writeSettingsProc.pendingPayload = settingsJson(writeSettingsProc.pendingOverrides)
     writeSettingsProc.running = true
   }
@@ -204,12 +215,24 @@ Item {
   // ---------- polling state.json ----------
   function refresh() {
     if (proc.running || controlPath === "") return
-    proc.command = ["bash", controlPath, "get-state"]
+    // Read the file directly: `control.sh get-state` synthesizes an IDLE
+    // object when the file is missing, which made a dead daemon look live.
+    proc.command = ["bash", "-c", "cat '" + stateDir + "/state.json' 2>/dev/null || true"]
     proc.running = true
   }
 
   function sendCommand(cmd) {
     if (controlPath === "") return
+    if (cmdProc.running) {
+      var q = pendingCommands.slice()
+      q.push(cmd)
+      pendingCommands = q
+      return
+    }
+    runCommand(cmd)
+  }
+
+  function runCommand(cmd) {
     cmdProc.command = ["env", "SHUTDOWN_TIMER_UI=1", "bash", controlPath, "send", cmd]
     cmdProc.running = true
   }
@@ -292,8 +315,15 @@ Item {
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: {
-      // Force a refresh so the bar reflects the new state quickly
-      root.refresh()
+      if (root.pendingCommands.length > 0) {
+        var q = root.pendingCommands.slice()
+        var next = q.shift()
+        root.pendingCommands = q
+        root.runCommand(next)
+      } else {
+        // Force a refresh so the bar reflects the new state quickly
+        root.refresh()
+      }
     }
   }
 
@@ -308,6 +338,15 @@ Item {
     if (!parsed || typeof parsed !== "object") {
       ok = false
       error = "Could not read shutdown-timer state"
+      // A missing/broken state file usually means the daemon is gone (SIGKILL,
+      // a crash, a removed build). The README promises the widget brings it
+      // back; rate-limit ensure so a persistent failure does not fork a
+      // process every second.
+      var now = Date.now()
+      if (now - lastEnsureAt > 5000) {
+        lastEnsureAt = now
+        ensureDaemon()
+      }
       return
     }
     ok = true

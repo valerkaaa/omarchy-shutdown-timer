@@ -1,5 +1,63 @@
 # Changelog
 
+## 3.0.11 — the audit round: no lost command, no silent deadline
+
+Six independent reviewers audited 3.0.10 (state machine, security/IPC, QML,
+tests, packaging/docs, red-team). This release closes every finding that can
+change a power action, plus the user-visible UI defects. Each fix has a test
+that fails on 3.0.10.
+
+- **Command channel.** A single `control` file is one slot: two commands 20 ms
+  apart lost one (12 concurrent commands: only 2 delivered). Commands are now
+  published as one file per command in `control.d` (unique name, written
+  outside, moved in atomically); the daemon claims each by rename. The old
+  `control` path is still read for external scripts. `tests/test_command_race.sh`
+  delivers 12 of 12.
+- **Unsaved requests are not consumed.** If both the pending journal and the
+  state write fail, the queued command is kept and replayed by the next daemon;
+  the in-memory hold alone dies with the process, and a replacement would fire
+  the old timer. The CLI now exits non-zero instead of printing a success when
+  the queue file cannot be published. `tests/test_pending_retention.sh`.
+- **Schedules.** A schedule due in the first 30 s after a start, or while the
+  daemon was not IDLE, was skipped for the day; `8:30` never matched the
+  zero-padded clock; `once` was mapped to a weekday and repeated weekly. The
+  check now runs every tick, catches up for two minutes, normalises the time,
+  and `once` removes its row after firing. `tests/test_schedule_grace.sh`.
+- **Leading zeros.** `set:010` armed 8 minutes (octal), `snooze:08` and
+  `set-secs:08` killed the daemon mid-command, settings such as `08` broke the
+  countdown comparison. Every digit field is normalised with `10#` before
+  arithmetic. `tests/test_octal.sh`.
+- **Pending requests.** A pending set whose deadline passed while the write was
+  blocked fired ~1 s after recovery with no window; derived commands (snooze,
+  pause, reset) were computed from the superseded `state.json`, discarding the
+  newer pending deadline. An overdue pending now opens the normal countdown
+  window, and commands build on the pending view. `tests/test_pending_request.sh`
+  (21 checks, including both cases).
+- **Removal/disable.** `disarm_now` ignored its state write; with an unwritable
+  dir a removed plugin left `ACTIVE` behind and a re-install fired it. Disarm
+  retries, the startup refusal path now runs the same disarm (clears pending and
+  restores the fade), and cleanup makes a last attempt. `reset` on a PAUSED
+  timer restarts the frozen remainder, not 1800 s.
+- **Process identity and lock.** `daemon-stop` accepted any cmdline containing
+  `daemon.sh` (a `tail -f daemon.sh` could be killed); it now requires
+  `bash <path>/daemon.sh`. Long-running children no longer inherit lock fd 200,
+  so a replacement daemon can take over after a kill during a fire. `uninstall`
+  still stops the daemon when the cancel cannot be published.
+- **File handling.** State, pending, history, schedules, settings and override
+  writes no longer follow a planted symlink at the fixed temp path; `reason` is
+  JSON-escaped; inhibitor reasons read the WHY column instead of the user name.
+- **UI.** Commands from a burst (wheel, pause+cancel, Esc+Enter) are queued in
+  Service and Overlay instead of being dropped by Quickshell's one-command
+  Process; the overlay resets its status on close and stays open when a cancel
+  fails; the ring drag starts from the real remainder; 12 h+ timers are no longer
+  halved; IPC `seconds` is honoured; an empty minutes box means zero; the
+  overlay uses `snoozeMins`; `reducedMotion` accepts the stored string; a dead
+  daemon is restarted and shown as urgent instead of painting a stale countdown.
+- **Tests.** The webhook test's third phase was vacuous (unset cap, recorder
+  deleted by teardown) and is now real; `run_all` counts skips and fails on a
+  red; the live layout test no longer leaves the dry-run switch on. New tests:
+  command race, schedule grace, octal, reset-on-paused, pending overdue/derived.
+
 ## 3.0.10 — a pending request is a file, not a variable
 
 - The pending cancel/pause/snooze hold lived only in daemon memory: a restart

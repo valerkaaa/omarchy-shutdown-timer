@@ -77,6 +77,7 @@ Panel {
   // urgent in the last minute and during the overlay countdown. A scheduled
   // firing counts as urgent from the start — it was not asked for just now.
   readonly property color barColor: {
+    if (!timerService.ok) return urgent
     if (timerService.status === "COUNTDOWN" || timerService.status === "COUNTDOWN_SCHED") return urgent
     if (timerService.status === "ACTIVE" && timerService.timeLeft <= 60) return urgent
     if (timerService.status === "ACTIVE" && timerService.timeLeft <= 300) return accent
@@ -124,6 +125,7 @@ Panel {
     onTriggered: root.wheelHint = ""
   }
   readonly property string barTooltip: {
+    if (!timerService.ok) return tr("error.daemon")
     if (root.wheelHint !== "") return root.wheelHint
     if (timerService.status === "IDLE") return tr("tooltip.idle")
     if (timerService.status === "PAUSED") return Model.actionLabel(timerService.action, language) + " — " + tr("btn.pause").toLowerCase() + " · " + Model.formatTime(timerService.timeLeft) + " · " + tr("tooltip.cancelHint")
@@ -177,7 +179,7 @@ Panel {
   readonly property int heroBaseMinutes: Math.max(1, Math.round(timerService.timeLeft / 60))
   readonly property int heroTotalMinutes: {
     var t = Number(timerService.targetTime) - Number(timerService.startTime)
-    return t > 0 ? Math.max(1, Math.round(t / 60)) : 720
+    return t > 0 ? Math.max(1, Math.round(t / 60)) : 1440
   }
   // 0 at the start of the timer, 1 at the deadline: drives the colour of the
   // ring, the way a HUD shifts from calm to alarm.
@@ -200,7 +202,7 @@ Panel {
   // proposed time in IDLE, the real remainder while a timer runs.
   readonly property real heroFraction: {
     if (root.scrubbing) {
-      var span = timerService.status === "IDLE" ? 720 : root.heroTotalMinutes
+      var span = timerService.status === "IDLE" ? 1440 : root.heroTotalMinutes
       return Math.max(0, Math.min(1, root.customMinutes / Math.max(1, span)))
     }
     if (timerService.status === "IDLE") return 1
@@ -331,7 +333,7 @@ Panel {
       } else if (focusSection === "dial") {
         // Left/right on the dial is a slider: one minute per step, five with
         // the same modifier the wheel uses.
-        customMinutes = Math.max(1, Math.min(720, Math.round(customMinutes) + dx * 5))
+        customMinutes = Math.max(1, Math.min(1440, Math.round(customMinutes) + dx * 5))
       } else if (focusSection === "action") {
         selectedAction = cycleIn(actionOptions, selectedAction, dx)
       } else if (focusSection === "repeat") {
@@ -407,7 +409,9 @@ Panel {
     if (repeatMode === "daily") return "1,2,3,4,5,6,7"
     if (repeatMode === "weekdays") return "1,2,3,4,5"
     if (repeatMode === "weekends") return "6,7"
-    return String(new Date().getDay() === 0 ? 7 : new Date().getDay())
+    // `once` is one occurrence: the daemon removes the row after it fires.
+    // Mapping it to today's weekday silently repeated it every week.
+    return "once"
   }
 
   function addSchedule() {
@@ -507,7 +511,7 @@ Panel {
       ? (fresh ? root.wheelBase : Math.max(1, Math.round(timerService.timeLeft / 60)))
       : Math.round(customMinutes)
 
-    var next = Math.max(1, Math.min(720, base + delta))
+    var next = Math.max(1, Math.min(1440, base + delta))
     if (running) timerService.setTimer(next, timerService.action || selectedAction)
     customMinutes = next
     root.wheelBase = next
@@ -525,7 +529,7 @@ Panel {
   function startTimer() {
     var mins = Math.round(customMinutes)
     if (!mins || mins < 1) mins = 1
-    if (mins > 720) mins = 720
+    if (mins > 1440) mins = 1440
     timerService.setTimer(mins, selectedAction)
     close()
   }
@@ -593,7 +597,7 @@ Panel {
     function set(payloadJson: string): string {
       var p = ({}); try { p = JSON.parse(payloadJson || "{}") } catch(e) {}
       if (p.minutes !== undefined) timerService.setTimer(p.minutes, p.action || "")
-      else if (p.seconds !== undefined) timerService.setTimer(Math.round(p.seconds / 60), p.action || "")
+      else if (p.seconds !== undefined) timerService.setTimerSeconds(p.seconds, p.action || "")
       else if (p.hours !== undefined) timerService.setTimer(p.hours * 60, p.action || "")
       else if (p.absolute !== undefined) timerService.setTimerAbsolute(p.absolute, p.action || "")
       return "ok"
@@ -1038,12 +1042,12 @@ Panel {
           if (next.length > 3) next = t
           root.typedMinutes = next
           var n = parseInt(next, 10)
-          if (n >= 1) root.customMinutes = Math.min(720, n)
+          if (n >= 1) root.customMinutes = Math.min(1440, n)
           return
         }
         // The wheel's keyboard twin: one minute a press, no pointer needed.
         if (t === "+" || t === "=") {
-          root.customMinutes = Math.min(720, Math.round(root.customMinutes) + 1)
+          root.customMinutes = Math.min(1440, Math.round(root.customMinutes) + 1)
           return
         }
         if (t === "-" || t === "_") {

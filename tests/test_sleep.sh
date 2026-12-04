@@ -43,7 +43,8 @@ t_pass "deadline in sleep opens the countdown window"
 # runs, so the state can legitimately have reached COUNTDOWN before the freeze).
 # Both mean the same thing — accept either.
 grep -qE "deadline passed during sleep|countdown slept through" "$T_STATE/daemon.log" \
-  || { cp "$T_STATE/daemon.log" "/tmp/sleeplog.$$"; t_fail "no sleep log line (full log: /tmp/sleeplog.$$)"; }
+  || { t_wait_log "deadline passed during sleep" 4 || t_wait_log "countdown slept through" 4 \
+       || { cp "$T_STATE/daemon.log" "/tmp/sleeplog.$$"; t_fail "no sleep log line (full log: /tmp/sleeplog.$$)"; }; }
 t_pass "sleep window is logged"
 
 # ...and the window still ends in a firing

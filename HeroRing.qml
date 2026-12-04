@@ -302,14 +302,17 @@ Item {
   property real dragFromAngle: 0
 
   function dragBegin(px, py) {
-    dragFromValue = scrubMinutes
+    // While a timer runs the ring is a delta from the real remainder, not from
+    // the last thing the scrubber happened to show: a +3 min drag on a 45 min
+    // timer used to land on 33 because the base was a stale 30.
+    dragFromValue = deltaMode ? Math.max(1, baseMinutes) : Math.max(1, scrubMinutes)
     dragFromAngle = angleAt(px, py)
   }
 
   function dragTo(px, py, fine) {
     var scale = fine ? 12 : dragMax
     var raw = dragFromValue + deltaMinutes(dragFromAngle, angleAt(px, py), scale)
-    var m = Math.max(1, Math.min(720, Math.round(raw)))
+    var m = Math.max(1, Math.min(1440, Math.round(raw)))
     scrubMinutes = m
     scrubbed(m)
     return m

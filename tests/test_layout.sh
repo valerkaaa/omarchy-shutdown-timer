@@ -22,6 +22,9 @@ fi
 
 cleanup() {
   "${CTL[@]}" cancel >/dev/null 2>&1 || true
+  # The dry-run switch is a file in the LIVE state dir: leaving it behind turns
+  # the user's next real shutdown into an echo.
+  "${CTL[@]}" override off >/dev/null 2>&1 || true
   "${IPC[@]}" debugTray "" >/dev/null 2>&1 || true
   "${IPC[@]}" close >/dev/null 2>&1 || true
 }

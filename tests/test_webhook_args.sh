@@ -28,18 +28,19 @@ SH
   chmod +x "$SHIM_DIR/curl"
 }
 
-# t_teardown wipes T_ROOT, so every phase recreates what it needs.
+# t_teardown wipes T_ROOT, so every phase recreates what it needs — including
+# the action recorder, which used to vanish after phase 1 and leave every
+# override invocation pointing at a missing file.
 fresh_phase() {
   t_teardown
   mkdir -p "$T_STATE" "$CAP"
   make_curl_shim
-}
-
-cat > "$T_ROOT/record-fire" <<SH
+  cat > "$T_ROOT/record-fire" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$1" >> "$T_ROOT/fired.log"
 SH
-chmod +x "$T_ROOT/record-fire"
+  chmod +x "$T_ROOT/record-fire"
+}
 
 # --- phase 1: what curl is handed ------------------------------------------
 fresh_phase
@@ -102,6 +103,9 @@ t_pass "path, content type and JSON body arrived intact"
 # --- phase 3: a URL that cannot be one config value is refused -------------
 fresh_phase
 export PATH="$SHIM_DIR:$PATH"
+# Phase 2 unsets the cap; without it the shim writes to /0.argv and the
+# "curl never ran" assertion below is vacuously true.
+export TIMER_TEST_CURL_CAP="$CAP"
 { printf '{"overlaySeconds":5,"webhookUrl":"https://hooks.example.test/x\n'
   printf 'output = "/tmp/shutdown-timer-pwned"\n"}\n'; } > "$T_STATE/settings.json"
 rm -f /tmp/shutdown-timer-pwned
