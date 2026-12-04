@@ -108,10 +108,13 @@ action can run. The live widget's daemon and state are not touched.
 
 ```
 bash tests/run_all.sh        # 23 test files, SUITE: ALL GREEN
-bash tools/acceptance.sh     # 27 passed, 1 failed (test_override under load; see below)
+bash tools/acceptance.sh     # 28 passed, 0 failed
 qmllint                      # 0 errors
 omarchy plugin validate .    # clean
 ```
 
 `tools/acceptance.sh` now cancels the live timer before running the suite, so a
-timer left by an earlier acceptance check cannot make the live tests flaky.
+timer left by an earlier acceptance check cannot make the live tests flaky. The
+harness gained `t_wait_log`: a state write commits before the log line that
+describes it, so tests that grep the instant `state.json` says `IDLE` wait for
+the line instead of racing it under load.

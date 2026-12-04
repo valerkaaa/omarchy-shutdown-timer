@@ -71,7 +71,7 @@ for i in $(seq 1 20); do
 done
 t_wait_for status IDLE 8 || t_fail "the timer never fired (st=$(t_state status))"
 t_pass "the timer fires when left alone"
-grep -q "firing poweroff" "$T_STATE/daemon.log" || t_fail "no firing line in the daemon log"
+t_wait_log "firing poweroff" 3 || t_fail "no firing line in the daemon log"
 t_pass "firing is logged"
 grep -q "executed" "$T_STATE/history.tsv" || t_fail "no executed history entry"
 t_pass "the fired run lands in history"

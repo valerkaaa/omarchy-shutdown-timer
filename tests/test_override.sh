@@ -27,17 +27,19 @@ fire_now() { # rewind the target to now+2 and wait for the firing
 }
 
 t_send "set:1:poweroff"
+t_wait_for status ACTIVE 5 || t_fail "the timer did not arm (st=$(t_state status))"
 fire_now
 t_pass "the timer fired without a real power action"
 
-grep -q "executed via override: printf" "$T_STATE/daemon.log" || t_fail "the file override did not run (log: $(tail -3 "$T_STATE/daemon.log"))"
+t_wait_log "executed via override: printf" 3 || t_fail "the file override did not run (log: $(tail -3 "$T_STATE/daemon.log"))"
 t_pass "the firing went through the FILE override, not the env one"
 
 # with the file gone, the env override takes over again
 rm -f "$T_STATE/action-override"
 t_send "set:1:poweroff"
+t_wait_for status ACTIVE 5 || t_fail "the timer did not re-arm (st=$(t_state status))"
 fire_now
-grep -q "executed via override: echo" "$T_STATE/daemon.log" || t_fail "env override not honoured after the file was removed"
+t_wait_log "executed via override: echo" 3 || t_fail "env override not honoured after the file was removed"
 t_pass "env override is honoured when the file is absent"
 
 echo "test_override: all passed"

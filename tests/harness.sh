@@ -63,6 +63,17 @@ t_wait_for() { # field value timeout_s
   return 1
 }
 
+# A state write commits before the log line that describes it; a test that
+# greps the instant state.json says IDLE can miss the line under load.
+t_wait_log() { # pattern [timeout_s]
+  local pat="$1" limit="${2:-5}" i=0
+  while (( i < limit * 10 )); do
+    grep -q -- "$pat" "$T_STATE/daemon.log" 2>/dev/null && return 0
+    sleep 0.1; i=$((i + 1))
+  done
+  return 1
+}
+
 t_assert_eq() { # got want label
   [[ "$1" == "$2" ]] || t_fail "$3: got '$1', want '$2'"
   t_pass "$3"

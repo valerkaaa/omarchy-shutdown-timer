@@ -49,7 +49,7 @@ t_pass "sleep window is logged"
 # ...and the window still ends in a firing
 t_wait_for status IDLE 10 || t_fail "the window never fired (st=$(t_state status))"
 t_pass "the window fires after its time"
-grep -q "firing poweroff" "$T_STATE/daemon.log" || t_fail "no firing line"
+t_wait_log "firing poweroff" 3 || t_fail "no firing line"
 t_pass "firing is logged"
 
 # a short gap (no sleep) must keep the instant-fire behaviour: arm, wait past
