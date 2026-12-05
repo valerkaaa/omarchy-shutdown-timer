@@ -390,7 +390,7 @@ write_state() {
   if ! ( set -C; printf '%s\n' "$line" > "$STATE_FILE.tmp" ); then
     return 1
   fi
-  if ! mv -f "$STATE_FILE.tmp" "$STATE_FILE"; then
+  if ! mv -fT "$STATE_FILE.tmp" "$STATE_FILE"; then
     return 1
   fi
   state_line="$line"
@@ -440,7 +440,7 @@ write_pending() {
   [[ -d "$PENDING_FILE.tmp" ]] && return 1
   rm -f "$PENDING_FILE.tmp" 2>/dev/null
   if ! ( set -C; printf '%s\n' "$line" > "$PENDING_FILE.tmp" ); then return 1; fi
-  mv -f "$PENDING_FILE.tmp" "$PENDING_FILE"
+  mv -fT "$PENDING_FILE.tmp" "$PENDING_FILE"
 }
 
 clear_pending_file() {
@@ -533,7 +533,7 @@ append_history() { # outcome action
   [[ -d "$HISTORY_FILE.tmp" ]] && return 0
   rm -f "$HISTORY_FILE.tmp" 2>/dev/null
   if ( set -C; tail -n 50 "$HISTORY_FILE" > "$HISTORY_FILE.tmp" ) 2>/dev/null; then
-    mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+    mv -fT "$HISTORY_FILE.tmp" "$HISTORY_FILE"
   fi
 }
 
@@ -592,7 +592,7 @@ check_schedules() {
       log "schedule $id not armed: could not write the last-fired stamp"
       continue
     fi
-    if ! mv -f "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
+    if ! mv -fT "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
       log "schedule $id not armed: could not replace $SCHEDULES_FILE"
       continue
     fi
@@ -606,7 +606,7 @@ check_schedules() {
         [[ -d "$SCHEDULES_FILE.tmp" ]] || rm -f "$SCHEDULES_FILE.tmp" 2>/dev/null
         if [[ ! -d "$SCHEDULES_FILE.tmp" ]] \
            && ( set -C; awk -F'\t' -v id="$id" '$1 != id {print}' "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" ) \
-           && mv -f "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
+           && mv -fT "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
           log "schedule $id removed (once)"
         else
           log "schedule $id fired but could not be removed"
@@ -923,7 +923,7 @@ process_command_impl() {
       if [[ -f "$SCHEDULES_FILE" ]]; then
         # $'	' is a real tab; "^$id	" in basic grep would match the letter t
         grep -v "^$id"$'	' "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" || true
-        mv -f "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"
+        mv -fT "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"
       fi
       log "schedule removed: $id"
       ;;

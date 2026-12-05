@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.0.13 — two reviewer findings on b52c113
+
+- **The settings payload travelled in argv.** `write-settings.sh` took the JSON
+  as an argument, and `/proc/<pid>/cmdline` is world-readable — a webhook URL can
+  carry an access token. The payload now goes over stdin, and the writer reads a
+  single line: bounded, so it returns at the newline even though Quickshell keeps
+  the pipe open (reading until EOF was the original hang). The QML writer sends
+  the payload with `write()` and never puts it in the command.
+  `tests/test_settings_writer.sh` checks both.
+- **A directory at the destination counted as a successful write.** `mv` without
+  `-T` moves the temp file *into* a directory named `settings.json` and returns
+  0, so the write looked committed while nothing was replaced. `write-settings.sh`
+  and every commit point in `daemon.sh` (state, pending, history, schedules) now
+  use `mv -T`, which replaces the exact destination or fails.
+  `tests/test_settings_writer.sh` and `tests/test_state_files.sh` cover it.
+
 ## 3.0.12 — three reviewer findings on 0f74a45
 
 Found by the reviewer on the 3.0.11 target. Each is reproduced by a test that

@@ -130,4 +130,21 @@ t_assert_eq "$(t_state snoozeCount)" "1" "and snoozing works again"
 t_send "cancel"
 t_assert_eq "$(t_state status)" "IDLE" "and it still cancels"
 
+# --- state.json replaced by a directory: the commit must fail, not "succeed" --
+# Without `mv -T`, mv moves the temp file *into* the directory and returns 0, so
+# the daemon would believe the state was written. It must report the failure.
+rm -f "$T_STATE/state.json"
+mkdir -p "$T_STATE/state.json"
+t_send "set:30:poweroff"
+sleep 1.2
+assert_alive "a directory at state.json"
+grep -qE "could not be persisted|could not persist" "$T_STATE/daemon.log" \
+  && t_pass "a directory at state.json is reported as a failed write" \
+  || t_fail "a directory at state.json was treated as a successful write"
+rmdir "$T_STATE/state.json" 2>/dev/null || true
+t_send "cancel"
+t_send "set:30:poweroff"
+t_assert_eq "$(t_state status)" "ACTIVE" "a real state.json works again"
+t_send "cancel"
+
 echo "test_state_files: all passed"

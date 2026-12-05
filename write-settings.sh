@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
-# write-settings.sh <state-dir> <json>
+# write-settings.sh <state-dir>
 #
-# Commit settings.json atomically. The JSON arrives as an ARGUMENT on purpose:
-# Quickshell's Process keeps its stdin open, so a writer that reads stdin until
-# EOF (`cat > tmp`) never finishes — the rename never runs and the settings are
-# silently lost. Reading an argument has no such dependency.
+# Commit settings.json atomically. The JSON arrives on STDIN as ONE line:
+#  - not as an argument, because a webhook URL in argv is world-readable in
+#    /proc/<pid>/cmdline, and webhook URLs can carry access tokens;
+#  - one line, not until EOF, because Quickshell keeps a Process's stdin open:
+#    `cat` would block forever, while `read` returns at the newline.
 #
 # The temp file is created with mktemp in the target directory (a planted
-# symlink at a fixed name cannot redirect the write), and the rename is the
-# commit. Exit status is meaningful: the caller retries only on failure.
+# symlink at a fixed name cannot redirect the write). `mv -T` replaces the exact
+# destination: without -T, `mv` moves the temp file *into* a directory named
+# settings.json and still reports success.
 set -uo pipefail
 
-state_dir="${1:?usage: write-settings.sh <state-dir> <json>}"
-json="${2-}"
-
+state_dir="${1:?usage: write-settings.sh <state-dir>}"
 [[ -n "$state_dir" ]] || { echo "write-settings: empty state dir" >&2; exit 2; }
+
+# Bounded read: one line, no EOF needed.
+IFS= read -r json || { echo "write-settings: no payload on stdin" >&2; exit 2; }
 
 if ! mkdir -p "$state_dir" 2>/dev/null; then
   echo "write-settings: cannot create $state_dir" >&2
@@ -34,7 +37,7 @@ if ! printf '%s' "$json" > "$tmp"; then
   echo "write-settings: cannot write $tmp" >&2
   exit 1
 fi
-if ! mv -f "$tmp" "$state_dir/settings.json"; then
+if ! mv -fT "$tmp" "$state_dir/settings.json"; then
   echo "write-settings: cannot replace $state_dir/settings.json" >&2
   exit 1
 fi

@@ -154,18 +154,27 @@ Item {
   Process {
     id: writeSettingsProc
     running: false
-    // No stdin. Quickshell keeps a Process's stdin open, so a writer that read
-    // until EOF never finished: the rename never ran and settings were lost
-    // without a trace. The payload travels as an argument to write-settings.sh.
+    // The payload goes over stdin as ONE line. Not as an argument: a webhook URL
+    // in argv is world-readable in /proc/<pid>/cmdline. And one line, not until
+    // EOF: Quickshell keeps stdin open, so the writer reads a single line and
+    // returns at the newline instead of blocking on EOF.
+    stdinEnabled: true
     command: ["bash", "-c", "true"]
     // A settings slider fires several writes in a row: one write at a time, and
     // a change that arrives mid-write is folded into one more write afterwards.
+    property string pendingPayload: ""
     property var pendingOverrides: null
     property bool dirty: false
     // A permanently failing write (read-only state dir) must not spin: retry a
     // few times, then stop and report the failure instead of retrying forever.
     property int retries: 0
     readonly property int maxRetries: 5
+    onStarted: {
+      if (pendingPayload !== "") {
+        write(pendingPayload + "\n")
+        pendingPayload = ""
+      }
+    }
     onExited: function(exitCode) {
       if (exitCode !== 0) {
         retries += 1
@@ -185,8 +194,8 @@ Item {
   }
 
   function startSettingsWrite() {
-    writeSettingsProc.command = ["bash", writeSettingsScript,
-      stateDir, settingsJson(writeSettingsProc.pendingOverrides)]
+    writeSettingsProc.command = ["bash", writeSettingsScript, stateDir]
+    writeSettingsProc.pendingPayload = settingsJson(writeSettingsProc.pendingOverrides)
     writeSettingsProc.running = true
   }
 
