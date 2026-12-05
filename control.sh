@@ -444,8 +444,18 @@ cmd_schedule() {
     remove)
       local id="${1:? schedule remove <id>}"; id="${id#\#}"
       ensure_daemon || return 1
+      # Do not print "removed" for a schedule that was never there: the daemon
+      # reports a failed removal in its log, but the CLI is what the user sees.
+      if [[ -f "$SCHEDULES_FILE" ]] && ! grep -q "^$id"$'\t' "$SCHEDULES_FILE"; then
+        echo "ERROR: no schedule #$id" >&2
+        return 1
+      fi
       submit "schedule-remove:$id" || return 1
-      sleep 0.2
+      sleep 0.3
+      if [[ -f "$SCHEDULES_FILE" ]] && grep -q "^$id"$'\t' "$SCHEDULES_FILE"; then
+        echo "ERROR: schedule #$id was not removed (the daemon could not rewrite the file)" >&2
+        return 1
+      fi
       echo "Schedule #$id removed"
       ;;
     *) echo "Usage: $0 schedule {add <HH:MM> <days> [action]|list|remove <id>}" >&2; exit 1 ;;

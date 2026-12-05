@@ -45,6 +45,9 @@ last=$(awk -F'\t' '$1=="id1"{print $5}' "$SCHED")
 t_pass "stamp saved for today"
 
 t_wait_for status IDLE 10 || t_fail "scheduled countdown did not complete (st=$(t_state status))"
+# The state is written IDLE *before* the action is dispatched (at-most-once), so
+# a check right after IDLE races the dispatch. Wait for the fire itself.
+for _ in $(seq 1 60); do [[ "$(fires)" == "1" ]] && break; sleep 0.1; done
 [[ "$(fires)" == "1" ]] || t_fail "expected exactly one fire after arming, got $(fires)"
 t_pass "the occurrence fired exactly once"
 

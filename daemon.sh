@@ -920,10 +920,39 @@ process_command_impl() {
         log "rejected schedule-remove: bad id '$id'"
         return 0
       fi
-      if [[ -f "$SCHEDULES_FILE" ]]; then
-        # $'	' is a real tab; "^$id	" in basic grep would match the letter t
-        grep -v "^$id"$'	' "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" || true
-        mv -fT "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"
+      if [[ -z "$id" ]]; then
+        log "rejected schedule-remove: empty id"
+        return 0
+      fi
+      if [[ ! -f "$SCHEDULES_FILE" ]]; then
+        log "schedule $id not removed: no $SCHEDULES_FILE"
+        return 0
+      fi
+      if ! grep -q "^$id"$'	' "$SCHEDULES_FILE"; then
+        log "schedule $id not removed: not in $SCHEDULES_FILE"
+        return 0
+      fi
+      # A fresh private staging file. The old code wrote the fixed
+      # `schedules.tsv.tmp` name: a symlink planted there was followed by `>`,
+      # and a failed staging or replacement still logged "removed", leaving the
+      # schedule armed. mktemp also fails loudly when the dir is unwritable.
+      local tmp rc=0
+      tmp=$(mktemp "$STATE_DIR/.schedules.XXXXXX") || {
+        log "schedule $id not removed: cannot create a staging file"
+        return 0
+      }
+      grep -v "^$id"$'	' "$SCHEDULES_FILE" > "$tmp" || rc=$?
+      # grep exits 1 when nothing matched (the file becomes empty) — that is a
+      # valid removal. 2 is a real error (a failed write, disk full).
+      if (( rc > 1 )); then
+        rm -f "$tmp"
+        log "schedule $id not removed: could not stage the new file"
+        return 0
+      fi
+      if ! mv -fT "$tmp" "$SCHEDULES_FILE"; then
+        rm -f "$tmp"
+        log "schedule $id not removed: could not replace $SCHEDULES_FILE"
+        return 0
       fi
       log "schedule removed: $id"
       ;;

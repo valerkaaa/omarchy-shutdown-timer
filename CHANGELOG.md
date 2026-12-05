@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.0.14 — a schedule removal that lied
+
+- **Removing a schedule could report success and leave it armed.** The removal
+  staged through the fixed `schedules.tsv.tmp` name with `>`, ignored a failed
+  staging write (`|| true`), ignored a failed `mv`, and logged `schedule
+  removed` unconditionally. A planted symlink at that fixed name was also
+  followed, so the staged write could land in another file. The daemon now
+  stages in a fresh private `mktemp` file, checks both the staging write
+  (`grep` exit 2 is an error; 1 just means the file becomes empty) and the
+  `mv -fT`, and logs "removed" only after the replacement succeeds. An id that
+  is not in the file is reported as not removed.
+  `control.sh schedule remove` now checks the row before submitting and after,
+  so the CLI no longer prints "removed" for a removal that failed.
+  `tests/test_schedule_remove.sh` fails on 637245a at the failed-replacement
+  check.
+
 ## 3.0.13 — two reviewer findings on b52c113
 
 - **The settings payload travelled in argv.** `write-settings.sh` took the JSON
