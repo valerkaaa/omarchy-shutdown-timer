@@ -16,6 +16,16 @@ fi
 fail=0
 ran=0
 skipped=0
+
+# Most tests finish in well under a minute. A few wait for a real firing, which
+# takes a tick plus the countdown window, so they get a longer per-file limit.
+# A limit is a safety net against a hang, not the expected duration.
+test_limit() {
+  case "$(basename "$1")" in
+    test_once_stale.sh) echo 300 ;;
+    *) echo 180 ;;
+  esac
+}
 # The live-widget tests go first: the daemon/update tests later in the suite
 # restart daemons and shell plugins, and a popup opened before that churn loses
 # focus mid-typing (a real red that is not a defect).
@@ -32,7 +42,7 @@ done
 for t in "${files[@]}"; do
   name=$(basename "$t")
   printf '\n===== %s =====\n' "$name"
-  out=$(timeout 180 bash "$t" 2>&1)
+  out=$(timeout "$(test_limit "$t")" bash "$t" 2>&1)
   rc=$?
   printf '%s\n' "$out"
   if (( rc != 0 )); then

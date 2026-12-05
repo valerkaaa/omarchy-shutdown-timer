@@ -55,7 +55,7 @@ Column {
     if (!step) return
     wheelEvents += 1
     wheelSource = source || "?"
-    host.customMinutes = Math.max(1, Math.min(720, Math.round(host.customMinutes) + step))
+    host.customMinutes = Math.max(1, Math.min(1440, Math.round(host.customMinutes) + step))
   }
 
   // Geometry the layout check reads: is the input centred under the dial,
@@ -531,7 +531,7 @@ Column {
                   width: Style.space(52)
                   height: Style.space(30)
                   placeholderText: String(Math.round(host.customMinutes))
-                  validator: IntValidator { bottom: 0; top: 720 }
+                  validator: IntValidator { bottom: 0; top: 1440 }
                   inputMethodHints: Qt.ImhDigitsOnly
                   // Read-only to Qt for life: see typeInto(). Turning a field
                   // editable is itself a clipboard read on Qt 6.12.
@@ -542,7 +542,7 @@ Column {
                     } else if (event.key === Qt.Key_Tab) {
                       ssField.forceActiveFocus(); event.accepted = true
                     } else {
-                      content.typeInto(mmField, event, 3, 720)
+                      content.typeInto(mmField, event, 4, 1440)
                     }
                   }
                   font.family: "monospace"

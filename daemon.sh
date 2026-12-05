@@ -575,6 +575,11 @@ check_schedules() {
     # due in the first half-minute of a run used to be skipped for the day.
     (( now >= target && now - target <= 120 )) || continue
     [[ "$last" == "$today" ]] && continue
+    # A once row is spent once it has a stamp, whatever the day. The stamp is a
+    # date, so "not today" is not evidence that the row has not fired: a row
+    # whose removal failed carries yesterday's stamp and would otherwise fire
+    # again on the next day.
+    if [[ "$days" == "once" && "$last" != "-" && -n "$last" ]]; then continue; fi
     days_match "$days" || continue
     fired_any=true
     # The stamp is the occurrence's only record. Arm the countdown only after
@@ -972,6 +977,7 @@ drain_control() {
       rm -f "$batch"
     else
       log "control queue kept for retry: $batch"
+      return 1
     fi
   fi
   if [[ ! -f "$batch" && -f "$CONTROL_FILE" ]] && mv -f "$CONTROL_FILE" "$batch" 2>/dev/null; then
@@ -979,6 +985,7 @@ drain_control() {
       rm -f "$batch"
     else
       log "control queue kept for retry: $batch"
+      return 1
     fi
   fi
   [[ -d "$CONTROL_DIR" ]] || return 0
@@ -988,8 +995,13 @@ drain_control() {
     if run_control_file "$f.processing"; then
       rm -f "$f.processing"
     else
+      # A command whose request is not durable keeps its place: applying the
+      # newer files behind it would let an older arm land after a newer cancel
+      # (the queue is ordered, and the user's last intent must win). Return the
+      # file and stop; the next tick retries it first.
       mv -f "$f.processing" "$f" 2>/dev/null || true
       log "control queue kept for retry: $f"
+      return 1
     fi
   done
 }
@@ -1117,6 +1129,11 @@ trap cleanup EXIT
 # the main loop simply continues, so the process never dies on a plain kill.
 trap 'exit 0' INT TERM
 
+# The journal goes first: a request that reached pending.transition but not
+# state.json is older than anything still in the queue, and its hold must be
+# in place before the queue is replayed. Replaying the queue first let a later
+# arm overwrite a journalled cancel.
+load_pending
 drain_control
 
 # ---------- main loop ----------
@@ -1128,8 +1145,6 @@ drain_control
 
 # A request that could not reach state.json is still on disk. Restore the hold
 # before the first tick so a restart cannot fire through a pending cancel.
-load_pending
-
 last_tick=$EPOCHSECONDS
 
 while true; do

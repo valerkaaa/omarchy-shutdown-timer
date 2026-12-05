@@ -1,5 +1,37 @@
 # Changelog
 
+## 3.0.12 — three reviewer findings on 0f74a45
+
+Found by the reviewer on the 3.0.11 target. Each is reproduced by a test that
+fails on 0f74a45.
+
+- **A spent `once` schedule fired again.** A `once` row whose removal failed
+  kept its stamp, and the day check compared the stamp with today: on the next
+  day the row looked fresh and fired again. A `once` row with any firing stamp
+  is now spent, whatever the date. `tests/test_once_stale.sh` reproduces the
+  second firing on 0f74a45 and passes now.
+- **An older command could override a newer one.** A command whose request was
+  not durable was kept, but the queue kept draining behind it, so a newer
+  command could be applied before it: an older arm then landed after a newer
+  cancel. The queue now stops at the first command that is not durable. The
+  journal is also loaded before the queue at startup, so a journalled request
+  is in place before anything from the queue is replayed.
+  `tests/test_retained_order.sh` fails 2 checks on 0f74a45 (scenario A). The
+  restart scenario (B) passes on both versions; it is kept as a regression
+  check, not as proof of the bug.
+- **Settings were silently lost.** Quickshell keeps a Process's stdin open, and
+  the settings writer read stdin until EOF: it never finished, so no settings
+  were written and no error was shown. The payload now travels as an argument
+  to `write-settings.sh`, which commits atomically. Failed writes retry at most
+  five times and then set `settingsFailed`. `tests/test_settings_writer.sh`
+  reproduces the hang with stdin held open.
+- **The minute box stopped at 12 hours.** The dial, the presets and the daemon
+  accept up to 1440 minutes (24 h), but the popup's minute box capped typing at
+  720 and accepted only three digits, so 1440 could not be entered at all
+  (`PopupContent.qml`, and the panel's typed-minutes path in `Panel.qml`).
+  Both now allow four digits and clamp at 1440. `tests/test_exact_fields.sh`
+  checks that 1440 is reachable and that 1500 is refused.
+
 ## 3.0.11 — the audit round: no lost command, no silent deadline
 
 Six independent reviewers audited 3.0.10 (state machine, security/IPC, QML,

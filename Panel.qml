@@ -1039,7 +1039,10 @@ Panel {
         if (t >= "0" && t <= "9") {
           var typed = root.typedMinutes
           var next = (typed === "" ? t : typed + t)
-          if (next.length > 3) next = t
+          // The ceiling is 1440 minutes (24 h), so four digits are legal. A
+          // fifth, or a value above the ceiling, starts a new number with the
+          // last digit instead of silently truncating the input.
+          if (next.length > 4 || parseInt(next, 10) > 1440) next = t
           root.typedMinutes = next
           var n = parseInt(next, 10)
           if (n >= 1) root.customMinutes = Math.min(1440, n)

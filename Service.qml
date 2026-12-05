@@ -102,6 +102,10 @@ Item {
   // ---------- paths ----------
   readonly property string pluginDir: String(Qt.resolvedUrl("control.sh")).replace(/^file:\/\//, "").replace(/\/control\.sh$/, "")
   readonly property string controlPath: pluginDir + "/control.sh"
+  readonly property string writeSettingsScript: pluginDir + "/write-settings.sh"
+  // True when the settings could not be saved after several retries. The shell
+  // keeps the widget's own state; the failure is visible here, not swallowed.
+  property bool settingsFailed: false
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy/plugins/shutdown-timer"
 
   // ---------- settings helpers ----------
@@ -150,36 +154,39 @@ Item {
   Process {
     id: writeSettingsProc
     running: false
-    stdinEnabled: true
+    // No stdin. Quickshell keeps a Process's stdin open, so a writer that read
+    // until EOF never finished: the rename never ran and settings were lost
+    // without a trace. The payload travels as an argument to write-settings.sh.
     command: ["bash", "-c", "true"]
     // A settings slider fires several writes in a row: one write at a time, and
     // a change that arrives mid-write is folded into one more write afterwards.
-    property string pendingPayload: ""
     property var pendingOverrides: null
     property bool dirty: false
-    onStarted: {
-      if (pendingPayload !== "") {
-        write(pendingPayload + "\n")
-        pendingPayload = ""
-      }
-    }
+    // A permanently failing write (read-only state dir) must not spin: retry a
+    // few times, then stop and report the failure instead of retrying forever.
+    property int retries: 0
+    readonly property int maxRetries: 5
     onExited: function(exitCode) {
-      // A settings write that failed (read-only/full state dir) must not be
-      // dropped silently: the daemon would keep the old language and timings.
-      if (exitCode !== 0) dirty = true
+      if (exitCode !== 0) {
+        retries += 1
+        if (retries > maxRetries) {
+          // Give up until the next real change; surface it instead of hiding it.
+          settingsFailed = true
+          dirty = false
+          return
+        }
+        dirty = true
+      } else {
+        retries = 0
+        settingsFailed = false
+      }
       if (dirty) { dirty = false; root.startSettingsWrite() }
     }
   }
 
   function startSettingsWrite() {
-    // `cat` copies the JSON from stdin; no shell interpolation of the payload
-    // and no fixed temp name (a planted symlink at settings.json.tmp used to
-    // redirect the write). The rename is the commit.
-    writeSettingsProc.command = ["bash", "-c",
-      "umask 077 && mkdir -p '" + stateDir + "' && t=$(mktemp '" + stateDir + "/settings.json.XXXXXX')"
-      + " && { cat > \"$t\" && mv -f \"$t\" '" + stateDir + "/settings.json'; }"
-      + " || { rm -f \"$t\"; exit 1; }"]
-    writeSettingsProc.pendingPayload = settingsJson(writeSettingsProc.pendingOverrides)
+    writeSettingsProc.command = ["bash", writeSettingsScript,
+      stateDir, settingsJson(writeSettingsProc.pendingOverrides)]
     writeSettingsProc.running = true
   }
 
