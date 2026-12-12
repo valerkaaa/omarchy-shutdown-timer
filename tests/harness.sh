@@ -24,6 +24,9 @@ t_setup() {
   mkdir -p "$T_STATE"
   export ACTION_OVERRIDE="${ACTION_OVERRIDE:-echo}"
   setsid bash "$PLUGIN_DIR/daemon.sh" >"$T_ROOT/daemon.log" 2>&1 </dev/null &
+  # The daemon is killed by PID, not by job control; disowning it keeps bash from
+  # printing a "Killed" line for every teardown into the test's own output.
+  disown $! 2>/dev/null || true
   local i
   for i in $(seq 1 40); do
     sleep 0.1
@@ -79,18 +82,99 @@ t_assert_eq() { # got want label
   t_pass "$3"
 }
 
-t_teardown() {
-  # Kill the tracked daemon AND any other daemon that belongs to THIS test's
-  # state dir — test_daemon restarts the daemon several times, and a failure
-  # mid-way would otherwise leak the untracked ones.
+# Enumerate a test's daemons by reading /proc — never with `pgrep`. Half of the
+# tests in this suite put a `pgrep` shim on PATH on purpose (it filters, sleeps,
+# sometimes exits early), and maintenance that asks the shim who is alive gets an
+# empty list and leaves the process running: that is how daemons lived for hours
+# holding the state lock of a scratch directory that no longer existed.
+# argv is checked by hand, and the state directory comes from the environment.
+is_daemon_process() { # pid
+  local -a a=()
+  mapfile -d '' -t a 2>/dev/null < "/proc/$1/cmdline" || return 1
+  [[ "${a[0]:-}" == "bash" || "${a[0]:-}" == "sh" ]] || return 1
+  [[ "${a[1]:-}" == "daemon.sh" || "${a[1]:-}" == */daemon.sh ]] || return 1
+  return 0
+}
+
+t_scan_daemons() { # state-dir -> pids (argv daemon.sh, XDG_STATE_HOME == $1)
+  local p pid d
+  for p in /proc/[0-9]*; do
+    pid="${p#/proc/}"
+    [[ "$pid" == "$$" ]] && continue
+    is_daemon_process "$pid" || continue
+    d=$(tr '\0' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^XDG_STATE_HOME=//p')
+    [[ "$d" == "$1" ]] && printf '%s\n' "$pid"
+  done
+  return 0
+}
+
+# Only a live process can hold the lock file, so the lock holders are the
+# authority on what is still running — argv or environment can be spoofed, a
+# held lock cannot.
+t_lock_holders() { # lock file
   local p
-  for p in $(pgrep -f 'plugins/honor.shutdown-timer/daemon.sh' 2>/dev/null); do
-    [[ "$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n 's/^XDG_STATE_HOME=//p')" == "$XDG_STATE_HOME" ]] && kill "$p" 2>/dev/null
+  for p in $(fuser "$1" 2>/dev/null); do
+    [[ "$p" =~ ^[0-9]+$ ]] && printf '%s\n' "$p"
   done
-  [[ -n "$T_DAEMON_PID" ]] && kill "$T_DAEMON_PID" 2>/dev/null
-  sleep 0.3
-  for p in $(pgrep -f 'plugins/honor.shutdown-timer/daemon.sh' 2>/dev/null); do
-    [[ "$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n 's/^XDG_STATE_HOME=//p')" == "$XDG_STATE_HOME" ]] && kill -9 "$p" 2>/dev/null
+  return 0
+}
+
+t_pid_alive() { # a zombie is dead: it holds no lock
+  [[ -r "/proc/$1/stat" ]] && [[ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != "Z" ]]
+}
+
+# TERM first so the daemon's own cleanup trap runs, then KILL as the backstop,
+# then a repeat until the lock is free and no daemon of this state dir is left.
+# Blocking on "did we send a signal" is not the same as "is it gone".
+t_kill_test_daemons() {
+  local round i p alive
+  local -a pids=()
+  for ((round = 0; round < 3; round++)); do
+    pids=()
+    mapfile -t pids < <(
+      {
+        t_scan_daemons "$XDG_STATE_HOME"
+        [[ -n "${T_DAEMON_PID:-}" ]] && printf '%s\n' "$T_DAEMON_PID"
+        t_lock_holders "$T_STATE/daemon.lock"
+      } | sort -u
+    )
+    (( ${#pids[@]} == 0 )) && break
+    for p in "${pids[@]}"; do
+      if t_pid_alive "$p"; then kill -TERM "$p" 2>/dev/null || true; fi
+    done
+    for ((i = 0; i < 30; i++)); do
+      alive=0
+      for p in "${pids[@]}"; do
+        if t_pid_alive "$p"; then alive=1; fi
+      done
+      (( alive == 0 )) && break
+      sleep 0.1
+    done
+    for p in "${pids[@]}"; do
+      if t_pid_alive "$p"; then kill -KILL "$p" 2>/dev/null || true; fi
+    done
+    for ((i = 0; i < 20; i++)); do
+      alive=0
+      for p in "${pids[@]}"; do
+        if t_pid_alive "$p"; then alive=1; fi
+      done
+      (( alive == 0 )) && break
+      sleep 0.1
+    done
   done
+  [[ -z "$(t_scan_daemons "$XDG_STATE_HOME")" ]] || return 1
+  [[ -z "$(t_lock_holders "$T_STATE/daemon.lock")" ]] || return 1
+  return 0
+}
+
+t_teardown() {
+  # Kill first, delete the state directory second: a daemon that outlives its
+  # directory keeps a lock on a deleted inode, and a later run that reuses the
+  # path inherits a lock nobody can take.
+  if ! t_kill_test_daemons; then
+    printf 'FAIL: a test daemon still holds %s — not deleting the state dir\n' "$T_STATE" >&2
+    return 1
+  fi
   rm -rf "$T_ROOT"
+  return 0
 }

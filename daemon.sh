@@ -146,13 +146,18 @@ if ! command -v flock >/dev/null 2>&1; then
 fi
 # `command -v` proves the name resolves, not that the binary works: a broken or
 # unexecutable flock fails the singleton lock below exactly like a held lock, and
-# the daemon would exit 0 with "another instance holds the lock". Probe it on an
-# fd that belongs to nobody else.
-if ! ( exec 9</dev/null; flock -n 9 ) 2>/dev/null; then
+# the daemon would exit 0 with "another instance holds the lock". Probe it on a
+# private file — not on /dev/null, whose inode is shared by every process on the
+# machine: two daemons starting at once would lock the same inode and one would
+# report a working flock as broken.
+probe_file=$(mktemp "${TMPDIR:-/tmp}/shutdown-timer-flock-probe.XXXXXX" 2>/dev/null || true)
+if [[ -z "$probe_file" ]] || ! ( exec 9<"$probe_file"; flock -n 9 ) 2>/dev/null; then
+  [[ -n "$probe_file" ]] && rm -f "$probe_file"
   log "flock is present at $(command -v flock) but does not work — refusing to start"
   printf 'shutdown-timer: flock at %s does not work — the daemon cannot start\n' "$(command -v flock)" >&2
   exit 1
 fi
+rm -f "$probe_file"
 
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then

@@ -40,6 +40,25 @@ the freeze is lifted.*
   read-only state directory, a second uninstall holding the lock, and a clean
   run — and insists on rc, stdout, stderr and the bytes of `state.json` in each.
   Red on 3.0.20.
+- **The `flock` probe proved the wrong thing: it locked `/dev/null`.** `/dev/null`
+  is one inode shared by every process on the machine, so two daemons starting
+  at the same moment fought over the same lock and one of them refused to start
+  with `flock is present … but does not work` — a working binary reported as
+  broken, and the timer not served. Found while starting test daemons in
+  parallel; the probe now uses a private `mktemp` file.
+- **Test harness: no daemon outlives its test.** `tests/harness.sh` finds its
+  daemons by reading `/proc` (argv + `XDG_STATE_HOME`) and the lock holder with
+  `fuser`, never with `pgrep`: half of these tests put a `pgrep` shim on PATH on
+  purpose, and a cleanup that asked the shim who was alive got an empty answer
+  and left the process running — eight such daemons from earlier runs were
+  found, the oldest 5 h 40 min old, holding the locks of scratch directories
+  that no longer existed. Kill order is TERM, a bounded wait, KILL, then a
+  repeat until the lock is free — a SIGSTOPped daemon never runs its trap, and
+  "we sent a signal" is not "it is gone". `tests/run_all.sh` refuses to print
+  `ALL GREEN` while a test daemon is alive: it names the test, prints the pid,
+  the state directory and whether the daemon is an orphan (its directory was
+  deleted), kills it, verifies the disappearance, and fails the run. The live
+  widget daemon from `~/.local/state` is never counted or killed.
 - `tests/test_exact_fields.sh` no longer sleeps between keystrokes: it types
   against the box text, resends a lost key and clears a box that shows
   something else, because a loaded machine once turned `1440` into `10`. The
