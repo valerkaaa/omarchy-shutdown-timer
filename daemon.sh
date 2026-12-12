@@ -196,6 +196,7 @@ num_setting() { # key default min max
 reload_settings() {
   notify_early_secs=$(( $(num_setting notifyEarlyMins 5 0 60) * 60 ))
   overlay_seconds=$(num_setting overlaySeconds 30 5 120)
+  # shellcheck disable=SC2034  # advertised in README; the CLI owns the default
   snooze_mins=$(num_setting snoozeMins 5 1 60)
   snooze_limit=$(num_setting snoozeLimit 3 0 99)
   quiet=$(settings_field quiet false)
@@ -659,6 +660,9 @@ schedule_is_armed() {
   [[ "$raw" =~ \"mode\":[[:space:]]*\"schedule\" ]]
 }
 
+# Every rewrite here reads schedules.tsv and writes its own .tmp sibling before
+# `mv -fT`; the paths differ, so SC2094's "same file" guess does not apply.
+# shellcheck disable=SC2094
 check_schedules() {
   [[ -f "$SCHEDULES_FILE" ]] || return 0
   [[ "$status" == "IDLE" ]] || return 0
@@ -1086,7 +1090,7 @@ process_command_impl() {
       # form is still valid for scripts that do not wait for an answer.
       local rest="${cmd#schedule-remove:}"
       local id="${rest%%:*}" reqid=""
-      local fired_line="" fired_date="" fired_hm="" fired_act="" f1="" f2="" f3="" f4="" f5=""
+      local fired_line="" fired_date="" fired_hm="" fired_act="" f3="" f4="" f5=""
       [[ "$rest" == *:* ]] && reqid="${rest#*:}"
       if [[ -n "$reqid" && ! "$reqid" =~ ^[0-9A-Za-z-]+$ ]]; then
         log "rejected schedule-remove: bad reqid '$reqid'"
@@ -1109,7 +1113,7 @@ process_command_impl() {
       elif fired_line=$(fired_record "$id"); then
         # The row is gone because this occurrence fired. A live scheduled
         # countdown is one answer; a firing from yesterday is another.
-        IFS=$'\t' read -r f1 f2 f3 f4 f5 <<< "$fired_line"
+        IFS=$'\t' read -r _fired_id _fired_epoch f3 f4 f5 <<< "$fired_line"
         if [[ -n "$f5" ]]; then
           fired_date="$f3"; fired_hm="$f4"; fired_act="$f5"
         else
@@ -1430,7 +1434,7 @@ while true; do
   [[ -n "$pending_kind" ]] && timeout=0.2
 
   # wait for a poke or the timeout; `read -t` is a builtin (no fork per tick)
-  read -t "$timeout" -u 9 _poke || true
+  read -r -t "$timeout" -u 9 _poke || true
   drain_control
   read_state
 

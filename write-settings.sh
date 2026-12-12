@@ -29,17 +29,21 @@ tmp=$(mktemp "$state_dir/settings.json.XXXXXX" 2>/dev/null) || {
   exit 1
 }
 
+# Invoked by the EXIT trap below, not by a direct call: a signal during the
+# write must not leave a temp file behind.
+# shellcheck disable=SC2329
 cleanup() { rm -f "$tmp" 2>/dev/null || true; }
 trap cleanup EXIT
 
 umask 077
 if ! printf '%s' "$json" > "$tmp"; then
+  rm -f "$tmp"
   echo "write-settings: cannot write $tmp" >&2
   exit 1
 fi
 if ! mv -fT "$tmp" "$state_dir/settings.json"; then
+  rm -f "$tmp"
   echo "write-settings: cannot replace $state_dir/settings.json" >&2
   exit 1
 fi
-trap - EXIT
 exit 0

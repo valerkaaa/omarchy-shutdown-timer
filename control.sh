@@ -30,7 +30,6 @@ mkdir -p "$STATE_DIR"
 
 STATE_FILE="$STATE_DIR/state.json"
 OVERRIDE_FILE="$STATE_DIR/action-override"
-CONTROL_FILE="$STATE_DIR/control"
 CONTROL_DIR="$STATE_DIR/control.d"
 FIFO="$STATE_DIR/wake"
 PID_FILE="$STATE_DIR/daemon.pid"
