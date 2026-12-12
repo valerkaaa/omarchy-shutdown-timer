@@ -250,8 +250,30 @@ submit() { # command
 # read it. Two minutes is far beyond the 2 s wait and safely behind any result
 # still being written. The daemon runs the same cleanup.
 prune_results() {
-  [[ -d "$RESULTS_DIR" ]] || return 0
+  [[ -d "$RESULTS_DIR" && ! -L "$RESULTS_DIR" ]] || return 0
   find "$RESULTS_DIR" -maxdepth 1 -type f -mmin +2 -delete 2>/dev/null || true
+}
+
+# results/ is a directory this plugin owns. Following a symlink there (or
+# inheriting an unsafe mode) would let another path receive result files.
+ensure_results_dir() {
+  if [[ -L "$RESULTS_DIR" ]]; then
+    echo "ERROR: $RESULTS_DIR is a symlink; refusing to write results" >&2
+    return 1
+  fi
+  if [[ -e "$RESULTS_DIR" && ! -d "$RESULTS_DIR" ]]; then
+    echo "ERROR: $RESULTS_DIR is not a directory" >&2
+    return 1
+  fi
+  if [[ ! -d "$RESULTS_DIR" ]]; then
+    mkdir -m 700 "$RESULTS_DIR" || { echo "ERROR: cannot create $RESULTS_DIR" >&2; return 1; }
+  fi
+  local owner mode
+  owner=$(stat -c '%u' -- "$RESULTS_DIR" 2>/dev/null) || { echo "ERROR: cannot stat $RESULTS_DIR" >&2; return 1; }
+  [[ "$owner" == "$EUID" ]] || { echo "ERROR: $RESULTS_DIR is owned by uid $owner" >&2; return 1; }
+  mode=$(stat -c '%a' -- "$RESULTS_DIR" 2>/dev/null) || { echo "ERROR: cannot stat $RESULTS_DIR" >&2; return 1; }
+  [[ "$mode" == "700" ]] || chmod 700 "$RESULTS_DIR" 2>/dev/null \
+    || { echo "ERROR: $RESULTS_DIR has mode $mode" >&2; return 1; }
 }
 
 get_state() { [[ -f "$STATE_FILE" ]] && cat "$STATE_FILE" || echo '{"status":"IDLE"}'; }
@@ -440,10 +462,7 @@ cmd_schedule() {
       ensure_daemon || return 1
       local id; id=$(date +%s%N | tail -c 8)
       local reqid="$$-${EPOCHSECONDS}-${RANDOM}" result="" i
-      if ! mkdir -p -m 700 "$RESULTS_DIR"; then
-        echo "ERROR: cannot create $RESULTS_DIR" >&2
-        return 1
-      fi
+      ensure_results_dir || return 1
       prune_results
       # The daemon must confirm the row reached disk. A `>>` append could fail
       # on a full or read-only state dir and still leave the CLI printing
@@ -487,10 +506,7 @@ cmd_schedule() {
       fi
       ensure_daemon || return 1
       local reqid="$$-${EPOCHSECONDS}-${RANDOM}" result="" i
-      if ! mkdir -p -m 700 "$RESULTS_DIR"; then
-        echo "ERROR: cannot create $RESULTS_DIR" >&2
-        return 1
-      fi
+      ensure_results_dir || return 1
       prune_results
       submit "schedule-remove:${id}:${reqid}" || return 1
       # 40 * 0.05 s: long enough for a busy daemon to drain the queue, short
@@ -501,17 +517,32 @@ cmd_schedule() {
         sleep 0.05
       done
       rm -f "$RESULTS_DIR/$reqid"
-      case "$result" in
+      local result_word="$result" rtime="" raction="" rest=""
+      if [[ "$result" == *" "* ]]; then
+        result_word="${result%% *}"
+        rest="${result#* }"
+        rtime="${rest%% *}"
+        [[ "$rest" == *" "* ]] && raction="${rest#* }"
+      fi
+      case "$result_word" in
         removed)
           echo "Schedule #$id removed"
+          ;;
+        removed-armed)
+          echo "Schedule #$id removed"
+          echo "WARNING: a countdown armed by schedule #$id is still running; run \`cancel\` to stop it" >&2
           ;;
         not-found)
           echo "ERROR: no schedule #$id" >&2
           return 1
           ;;
-        already-fired)
-          echo "ERROR: schedule #$id already fired — a countdown is running; run \`cancel\` to stop it" >&2
+        already-fired-armed)
+          echo "ERROR: schedule #$id already fired at ${rtime:-?}${raction:+ ($raction)} — a countdown is running; run \`cancel\` to stop it" >&2
           echo "ERROR: the shutdown is still armed" >&2
+          return 1
+          ;;
+        already-fired)
+          echo "ERROR: schedule #$id already fired earlier at ${rtime:-?}${raction:+ ($raction)} — nothing is armed" >&2
           return 1
           ;;
         error)

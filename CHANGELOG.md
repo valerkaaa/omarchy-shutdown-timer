@@ -15,6 +15,28 @@
   with `mv -fT`, so a failed write is an `error`. A symlink or non-regular file
   at `schedules.tsv` is refused before the write, and the link target is never
   touched.
+- **A fired recurring schedule was removed silently while its countdown ran.**
+  The row of a non-`once` schedule stays after firing, so `schedule remove`
+  answered `removed` while `COUNTDOWN_SCHED` (mode `schedule`) was still
+  counting down. The daemon now checks the live state after a successful row
+  removal and answers `removed-armed`; the CLI prints the removal and a warning
+  naming `cancel`. A user timer (`mode` not `schedule`) gets no warning.
+- **A failed `fired.tsv` write still removed the `once` row.** That lost the
+  only trace of the firing and made the next removal answer `not-found` while a
+  countdown was armed. A failed record now keeps the row (its `last` stamp
+  already prevents a second fire), and the failure is logged.
+- **An old `fired.tsv` row was called a running countdown.** A row from
+  yesterday or a reused id produced "a countdown is running" in `IDLE`. The
+  daemon now answers `already-fired-armed` only when the live state is
+  `ACTIVE` / `COUNTDOWN` / `COUNTDOWN_SCHED` with mode `schedule`; otherwise
+  `already-fired` with the original time and action. `fired.tsv` rows carry
+  `id<TAB>epoch<TAB>date<TAB>HH:MM<TAB>action`.
+- **Results and the fired record were written through symlinks.** `results/`
+  must be a real directory owned by the daemon user with mode `700` (it is
+  tightened, not followed); `fired.tsv` is rewritten with `mktemp` + `mv -fT`
+  and refuses a symlink or non-regular file. `tests/test_schedule_guard.sh`
+  covers the fired recurring schedule, a user timer, the failed record, the
+  old record at IDLE, and both symlinks.
 - **A late result file leaked.** A daemon answering after the CLI's 2 s wait
   left `results/<reqid>` behind forever. Both the daemon and the CLI now delete
   result files older than two minutes (`find -mmin +2`), so a fresh answer is

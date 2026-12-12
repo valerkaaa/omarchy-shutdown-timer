@@ -132,3 +132,54 @@ ok - a normal add is confirmed by the daemon and the row is on disk
 ok - an orphaned result is cleaned up and no result is left behind
 test_schedule_result: all passed
 ```
+
+## 3.0.16 follow-up — armed scheduled countdowns and symlink refusal
+
+A red-team pass on the 3.0.16 tree found three more cases of the same rule and
+one hardening gap.
+
+### B1 — a recurring schedule removed while its countdown ran
+
+A non-`once` row stays after firing. `daemon.sh` removed that row and answered
+`removed` while the live state was `COUNTDOWN_SCHED` / mode `schedule`, so the
+CLI was silent about the arming. The daemon now checks the live state after a
+successful removal and answers `removed-armed`; `control.sh` still prints
+`Schedule #id removed` (rc 0) and adds a warning that the countdown is running
+and `cancel` stops it. A user timer (mode not `schedule`) produces no warning.
+
+### B2 — a failed fired record still deleted the once row
+
+`record_fired … || log …` was followed by the `once` row removal. If the record
+failed (read-only disk, `fired.tsv` a directory, lock held), the firing left no
+trace and the next removal answered `not-found` with a countdown active. The
+once row is now kept when the record fails; its existing `last` stamp already
+prevents a second fire.
+
+### B3 — `already-fired` without a live-state check
+
+`fired.tsv` was only an id grep, so yesterday's firing produced "a countdown is
+running" in `IDLE`. The daemon now distinguishes `already-fired-armed` (live
+`ACTIVE` / `COUNTDOWN` / `COUNTDOWN_SCHED` with mode `schedule`) from
+`already-fired` (otherwise, with the original time and action). Rows carry
+`id<TAB>epoch<TAB>date<TAB>HH:MM<TAB>action`.
+
+### H1 — symlinks at `results/` and `fired.tsv`
+
+`results/` must be a real directory owned by the daemon user with mode `700`;
+an existing mode is tightened with `chmod`, a symlink or foreign owner is
+refused. `fired.tsv` is rewritten with `mktemp` + `mv -fT` under its lock and
+refuses a symlink or non-regular file. A failed result-dir check means the CLI
+gets no answer (non-zero, never success).
+
+**Verification.**
+
+```
+$ bash tests/test_schedule_guard.sh
+ok - a fired recurring schedule is removed with a countdown warning
+ok - a user timer does not produce a schedule countdown warning
+ok - a failed fired record keeps the once row and remove still sees it
+ok - a fired record at IDLE says nothing is armed
+ok - a symlink at results/ is refused
+ok - a symlink at fired.tsv is refused and its target is untouched
+test_schedule_guard: all passed
+```

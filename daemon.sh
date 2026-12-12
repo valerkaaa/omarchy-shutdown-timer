@@ -562,8 +562,23 @@ days_match() { # days-spec ; true if today matches
 # answers after the CLI's 2 s wait, nobody will read that file. Age, not
 # "not the current reqid", is the safe test: a result being written right now
 # has a fresh mtime, while an orphan is minutes old.
+ensure_results_dir() {
+  if [[ -L "$RESULTS_DIR" ]]; then log "refusing results: $RESULTS_DIR is a symlink"; return 1; fi
+  if [[ -e "$RESULTS_DIR" && ! -d "$RESULTS_DIR" ]]; then log "refusing results: $RESULTS_DIR is not a directory"; return 1; fi
+  if [[ ! -d "$RESULTS_DIR" ]]; then
+    mkdir -m 700 "$RESULTS_DIR" || { log "cannot create $RESULTS_DIR"; return 1; }
+  fi
+  local owner mode
+  owner=$(stat -c '%u' -- "$RESULTS_DIR" 2>/dev/null) || { log "cannot stat $RESULTS_DIR"; return 1; }
+  [[ "$owner" == "$EUID" ]] || { log "refusing results: $RESULTS_DIR is owned by uid $owner"; return 1; }
+  mode=$(stat -c '%a' -- "$RESULTS_DIR" 2>/dev/null) || { log "cannot stat $RESULTS_DIR"; return 1; }
+  if [[ "$mode" != "700" ]]; then
+    chmod 700 "$RESULTS_DIR" 2>/dev/null || { log "refusing results: $RESULTS_DIR has mode $mode"; return 1; }
+  fi
+}
+
 prune_results() {
-  [[ -d "$RESULTS_DIR" ]] || return 0
+  [[ -d "$RESULTS_DIR" && ! -L "$RESULTS_DIR" ]] || return 0
   find "$RESULTS_DIR" -maxdepth 1 -type f -mmin +2 -delete 2>/dev/null || true
 }
 
@@ -579,7 +594,7 @@ request_result() { # reqid word
   # command channel shared by the user's own processes must not be able to
   # traverse out of results/.
   [[ "$reqid" =~ ^[0-9A-Za-z-]+$ ]] || { log "refusing result for a bad reqid '$reqid'"; return 1; }
-  mkdir -p -m 700 "$RESULTS_DIR" || return 1
+  ensure_results_dir || return 1
   prune_results
   local tmp
   tmp=$(mktemp "$RESULTS_DIR/.result.XXXXXX") || return 1
@@ -612,8 +627,52 @@ record_fired() { # id hm
   } 201>"$STATE_DIR/fired.lock"
 }
 
-schedule_was_fired() { # id
-  [[ -s "$FIRED_FILE" ]] && grep -q "^$1"$'\t' "$FIRED_FILE"
+# fired.tsv is internal state: a symlink or a directory there must never be
+# followed or appended through. The file is rewritten with mktemp + mv -fT, so
+# a failed write leaves the previous rows intact.
+fired_file_ok() {
+  if [[ -L "$FIRED_FILE" ]]; then log "refusing fired record: $FIRED_FILE is a symlink"; return 1; fi
+  if [[ -e "$FIRED_FILE" && ! -f "$FIRED_FILE" ]]; then log "refusing fired record: $FIRED_FILE is not a regular file"; return 1; fi
+  return 0
+}
+
+record_fired() { # id hm action
+  local id="$1" hm="$2" act="${3:-}" tmp trim n
+  fired_file_ok || return 1
+  {
+    flock -x -w 2 201 || return 1
+    fired_file_ok || return 1
+    tmp=$(mktemp "$STATE_DIR/.fired.XXXXXX") || return 1
+    if [[ -f "$FIRED_FILE" ]] && ! cat "$FIRED_FILE" > "$tmp"; then
+      rm -f "$tmp"; return 1
+    fi
+    if ! printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$EPOCHSECONDS" "$(date +%F)" "$hm" "$act" >> "$tmp"; then
+      rm -f "$tmp"; return 1
+    fi
+    n=$(wc -l < "$tmp" 2>/dev/null || printf '0')
+    if (( n > 50 )); then
+      trim=$(mktemp "$STATE_DIR/.fired.XXXXXX") || { rm -f "$tmp"; return 1; }
+      if ! tail -n 50 "$tmp" > "$trim" || ! mv -fT "$trim" "$tmp"; then
+        rm -f "$tmp" "$trim"; return 1
+      fi
+    fi
+    if ! mv -fT "$tmp" "$FIRED_FILE"; then rm -f "$tmp"; return 1; fi
+  } 201>"$STATE_DIR/fired.lock"
+}
+
+fired_record() { # id -> last matching row
+  [[ -f "$FIRED_FILE" && ! -L "$FIRED_FILE" ]] || return 1
+  awk -F'\t' -v id="$1" '$1==id {line=$0} END {if (line!="") print line; else exit 1}' "$FIRED_FILE"
+}
+
+# The state file is the only authority on whether a countdown is live. A row
+# match in fired.tsv can be days old; without this check it would tell the
+# user a countdown is running while the machine is IDLE.
+schedule_is_armed() {
+  [[ -f "$STATE_FILE" ]] || return 1
+  local raw; raw=$(<"$STATE_FILE")
+  [[ "$raw" =~ \"status\":[[:space:]]*\"(ACTIVE|COUNTDOWN|COUNTDOWN_SCHED)\" ]] || return 1
+  [[ "$raw" =~ \"mode\":[[:space:]]*\"schedule\" ]]
 }
 
 check_schedules() {
@@ -664,17 +723,28 @@ check_schedules() {
       # removed: the row disappearing is then explainable, and `schedule
       # remove` can say "already fired" instead of "not found" or, worse,
       # "removed" while the countdown it armed is still running.
-      record_fired "$id" "$hm" || log "schedule $id fired but the fired record could not be written"
+      local fired_ok=1
+      if ! record_fired "$id" "$hm" "$act"; then
+        fired_ok=0
+        log "schedule $id fired but the fired record could not be written"
+      fi
       # `once` is a single occurrence, not a weekly weekday: drop the row after
       # it has fired (the stamp already prevents a second fire if this fails).
+      # If the fired record could not be written, keep the row: removing it
+      # would make a later `schedule remove` answer not-found while the
+      # countdown armed by this firing is still running.
       if [[ "$days" == "once" ]]; then
-        [[ -d "$SCHEDULES_FILE.tmp" ]] || rm -f "$SCHEDULES_FILE.tmp" 2>/dev/null
-        if [[ ! -d "$SCHEDULES_FILE.tmp" ]] \
-           && ( set -C; awk -F'\t' -v id="$id" '$1 != id {print}' "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" ) \
-           && mv -fT "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
-          log "schedule $id removed (once)"
+        if (( ! fired_ok )); then
+          log "schedule $id fired but its once row was kept: no fired record"
         else
-          log "schedule $id fired but could not be removed"
+          [[ -d "$SCHEDULES_FILE.tmp" ]] || rm -f "$SCHEDULES_FILE.tmp" 2>/dev/null
+          if [[ ! -d "$SCHEDULES_FILE.tmp" ]] \
+             && ( set -C; awk -F'\t' -v id="$id" '$1 != id {print}' "$SCHEDULES_FILE" > "$SCHEDULES_FILE.tmp" ) \
+             && mv -fT "$SCHEDULES_FILE.tmp" "$SCHEDULES_FILE"; then
+            log "schedule $id removed (once)"
+          else
+            log "schedule $id fired but could not be removed"
+          fi
         fi
       fi
     else
@@ -1032,6 +1102,7 @@ process_command_impl() {
       # form is still valid for scripts that do not wait for an answer.
       local rest="${cmd#schedule-remove:}"
       local id="${rest%%:*}" reqid=""
+      local fired_line="" fired_date="" fired_hm="" fired_act="" f1="" f2="" f3="" f4="" f5=""
       [[ "$rest" == *:* ]] && reqid="${rest#*:}"
       if [[ -n "$reqid" && ! "$reqid" =~ ^[0-9A-Za-z-]+$ ]]; then
         log "rejected schedule-remove: bad reqid '$reqid'"
@@ -1051,13 +1122,22 @@ process_command_impl() {
       fi
       if [[ -f "$SCHEDULES_FILE" ]] && grep -q "^$id"$'	' "$SCHEDULES_FILE"; then
         : # present: go on to remove it
-      elif schedule_was_fired "$id"; then
-        # The row is gone because this occurrence fired (a once row removes
-        # itself), and a countdown may be counting down right now. Saying
-        # "removed" here is the one answer that can let a user walk away from
-        # a machine that is about to power off.
-        log "schedule $id not removed: already fired"
-        request_result "$reqid" already-fired
+      elif fired_line=$(fired_record "$id"); then
+        # The row is gone because this occurrence fired. A live scheduled
+        # countdown is one answer; a firing from yesterday is another.
+        IFS=$'\t' read -r f1 f2 f3 f4 f5 <<< "$fired_line"
+        if [[ -n "$f5" ]]; then
+          fired_date="$f3"; fired_hm="$f4"; fired_act="$f5"
+        else
+          fired_hm="$f3"; fired_act=""
+        fi
+        if schedule_is_armed; then
+          log "schedule $id not removed: already fired, a scheduled countdown is armed"
+          request_result "$reqid" "already-fired-armed $fired_hm $fired_act"
+        else
+          log "schedule $id not removed: already fired at $fired_date $fired_hm"
+          request_result "$reqid" "already-fired $fired_hm $fired_act"
+        fi
         return 0
       else
         log "schedule $id not removed: not in $SCHEDULES_FILE"
@@ -1090,7 +1170,12 @@ process_command_impl() {
         return 0
       fi
       log "schedule removed: $id"
-      request_result "$reqid" removed
+      if schedule_is_armed; then
+        log "schedule $id removed while a scheduled countdown is armed"
+        request_result "$reqid" removed-armed
+      else
+        request_result "$reqid" removed
+      fi
       ;;
     ping) : ;;
     *) log "unknown command: $cmd" ;;
