@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.0.16 — schedule changes answer on the add path too
+
+- **`schedule add` reported success without confirmation.** `daemon.sh` did
+  `printf … >> "$SCHEDULES_FILE"` and logged "schedule added" without checking
+  the write, and `control.sh` slept 0.3 s and printed "Schedule added"
+  unconditionally. A full or read-only state directory showed a schedule that
+  did not exist — the same false success 3.0.15 removed from `schedule remove`.
+  The CLI now sends `schedule-add:<id>:<time>:<days>:<action>:<reqid>` and
+  accepts only `added`; a daemon `error` or no answer exits non-zero and says
+  the schedule may not have been added. The old no-reqid form still works.
+- **The add wrote through a symlink at `schedules.tsv` and could not report a
+  failed write.** The row is now staged in a private `mktemp` file and committed
+  with `mv -fT`, so a failed write is an `error`. A symlink or non-regular file
+  at `schedules.tsv` is refused before the write, and the link target is never
+  touched.
+- **A late result file leaked.** A daemon answering after the CLI's 2 s wait
+  left `results/<reqid>` behind forever. Both the daemon and the CLI now delete
+  result files older than two minutes (`find -mmin +2`), so a fresh answer is
+  never raced. `tests/test_schedule_result.sh` covers a blocked write, a
+  symlink at `schedules.tsv`, a confirmed add and an orphaned result.
+
 ## 3.0.15 — schedule removal answers the request, not the file
 
 - **A schedule removal could report success while a shutdown was counting

@@ -245,6 +245,15 @@ submit() { # command
   return 1
 }
 
+# A result file is consumed by the CLI that asked for it. A daemon that answers
+# after the CLI's timeout leaves an orphan, and no future command would ever
+# read it. Two minutes is far beyond the 2 s wait and safely behind any result
+# still being written. The daemon runs the same cleanup.
+prune_results() {
+  [[ -d "$RESULTS_DIR" ]] || return 0
+  find "$RESULTS_DIR" -maxdepth 1 -type f -mmin +2 -delete 2>/dev/null || true
+}
+
 get_state() { [[ -f "$STATE_FILE" ]] && cat "$STATE_FILE" || echo '{"status":"IDLE"}'; }
 
 # ---------- language ----------
@@ -430,9 +439,34 @@ cmd_schedule() {
       [[ -n "$norm" ]] || { echo "ERROR: empty days" >&2; exit 1; }
       ensure_daemon || return 1
       local id; id=$(date +%s%N | tail -c 8)
-      submit "schedule-add:${id}:${time}:${norm}:${action}" || return 1
-      sleep 0.3
-      echo "Schedule added: #$id $(at_time "$time") $(days_label "$norm") — $(action_label "$action")"
+      local reqid="$$-${EPOCHSECONDS}-${RANDOM}" result="" i
+      if ! mkdir -p -m 700 "$RESULTS_DIR"; then
+        echo "ERROR: cannot create $RESULTS_DIR" >&2
+        return 1
+      fi
+      prune_results
+      # The daemon must confirm the row reached disk. A `>>` append could fail
+      # on a full or read-only state dir and still leave the CLI printing
+      # "Schedule added"; the reply names this request, not "a row exists".
+      submit "schedule-add:${id}:${time}:${norm}:${action}:${reqid}" || return 1
+      for ((i = 0; i < 40; i++)); do
+        if [[ -f "$RESULTS_DIR/$reqid" ]]; then result=$(<"$RESULTS_DIR/$reqid"); break; fi
+        sleep 0.05
+      done
+      rm -f "$RESULTS_DIR/$reqid"
+      case "$result" in
+        added)
+          echo "Schedule added: #$id $(at_time "$time") $(days_label "$norm") — $(action_label "$action")"
+          ;;
+        error)
+          echo "ERROR: schedule #$id was not added (the daemon could not write $SCHEDULES_FILE)" >&2
+          return 1
+          ;;
+        *)
+          echo "ERROR: the daemon did not answer — schedule #$id may not have been added; run \`schedule list\` to check" >&2
+          return 1
+          ;;
+      esac
       ;;
     list)
       [[ -f "$SCHEDULES_FILE" ]] || { echo "No schedules"; return; }
@@ -457,6 +491,7 @@ cmd_schedule() {
         echo "ERROR: cannot create $RESULTS_DIR" >&2
         return 1
       fi
+      prune_results
       submit "schedule-remove:${id}:${reqid}" || return 1
       # 40 * 0.05 s: long enough for a busy daemon to drain the queue, short
       # enough that a dead one does not turn the CLI into a hang. No answer is

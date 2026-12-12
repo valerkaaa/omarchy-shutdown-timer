@@ -224,7 +224,7 @@ cd ~/.config/omarchy/plugins/honor.shutdown-timer
 | `pause` · `resume` | カウントダウンを止めて再開 |
 | `snooze <分>` | 実行中のタイマーに分を足す |
 | `cancel` · `reset` | タイマーを外す、または元の長さで再スタートする |
-| `schedule add\|list\|remove` | 繰り返しタイマー。`remove` はデーモンの応答を待つ（発火済みの `once` はカウントダウン中と報告） |
+| `schedule add\|list\|remove` | 繰り返しタイマー。`add` と `remove` はデーモンの応答を待つ（書き込み失敗はエラー、発火済みの `once` はカウントダウン中と報告） |
 | `history` | 直近の実行と結果 |
 | `override echo\|off` | ドライランの切り替え |
 
@@ -350,9 +350,11 @@ python3 tools/contrast_report.py   # テーマ表面に対する文字のコン�
 - スケジュールは「実行済み」スタンプが保存された後にだけ武装します。スタンプを
   書けない場合はその回を飛ばして後で再試行し、最初のカウントダウンが終わった後に
   同じ回を再武装することはありません。
-- `schedule remove` はそのリクエスト固有の結果（`removed` / `not-found` /
-  `already-fired` / `error`）を待ちます。`once` の行は発火によって消えることが
-  あり、その場合はカウントダウン中と報告し、`cancel` で止められます。
+- `schedule add` と `schedule remove` はそのリクエスト固有の結果を待ちます。
+  `add` は `added` か `error`（`schedules.tsv` へのシンボリックリンクは
+  拒否され、たどられません）、`remove` は `removed` / `not-found` /
+  `already-fired` / `error`。`once` の行は発火によって消えることがあり、
+  その場合はカウントダウン中と報告し、`cancel` で止められます。
 
 ## ファイル
 

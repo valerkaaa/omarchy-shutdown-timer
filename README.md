@@ -232,7 +232,7 @@ cd ~/.config/omarchy/plugins/honor.shutdown-timer
 | `pause` · `resume` | stop and restart the countdown |
 | `snooze <min>` | add minutes to a running timer |
 | `cancel` · `reset` | drop the timer, or restart it at its original duration |
-| `schedule add\|list\|remove` | repeating timers; `remove` waits for the daemon's answer (a fired `once` timer reports that its countdown is running) |
+| `schedule add\|list\|remove` | repeating timers; `add` and `remove` wait for the daemon's answer (a failed write is an error; a fired `once` reports a running countdown) |
 | `history` | the last runs and their outcome |
 | `override echo\|off` | the dry-run switch |
 
@@ -369,9 +369,11 @@ Most of it runs without a live shell, so it works over SSH.
 - A schedule arms only after its last-fired stamp is saved. If the stamp cannot
   be written the occurrence is skipped and retried later; it is never re-armed
   after its first countdown.
-- `schedule remove` waits for a result specific to that request: `removed`,
-  `not-found`, `already-fired` or `error`. A `once` row can disappear because
-  it fired; that answer says a countdown is running, and `cancel` stops it.
+- `schedule add` and `schedule remove` wait for a result specific to that
+  request. An add is `added` or `error` (a symlink at `schedules.tsv` is
+  refused, not followed); a removal is `removed`, `not-found`, `already-fired`
+  or `error`. A `once` row can disappear because it fired; that answer says a
+  countdown is running, and `cancel` stops it.
 
 ## Files
 

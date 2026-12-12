@@ -558,6 +558,15 @@ days_match() { # days-spec ; true if today matches
   return 1
 }
 
+# A result file is consumed by the CLI that asked for it. When the daemon
+# answers after the CLI's 2 s wait, nobody will read that file. Age, not
+# "not the current reqid", is the safe test: a result being written right now
+# has a fresh mtime, while an orphan is minutes old.
+prune_results() {
+  [[ -d "$RESULTS_DIR" ]] || return 0
+  find "$RESULTS_DIR" -maxdepth 1 -type f -mmin +2 -delete 2>/dev/null || true
+}
+
 # A result file is the daemon's answer to one concrete CLI request. The CLI
 # cannot infer success from the row disappearing: a one-shot row disappears
 # when it fires too, and that arms a countdown. The name is the reqid the CLI
@@ -571,6 +580,7 @@ request_result() { # reqid word
   # traverse out of results/.
   [[ "$reqid" =~ ^[0-9A-Za-z-]+$ ]] || { log "refusing result for a bad reqid '$reqid'"; return 1; }
   mkdir -p -m 700 "$RESULTS_DIR" || return 1
+  prune_results
   local tmp
   tmp=$(mktemp "$RESULTS_DIR/.result.XXXXXX") || return 1
   if ! printf '%s\n' "$word" > "$tmp" || ! mv -fT "$tmp" "$RESULTS_DIR/$reqid"; then
@@ -937,8 +947,10 @@ process_command_impl() {
       fi
       ;;
     schedule-add:*)
-      # schedule-add:ID:HH:MM:DAYS:ACTION — HH:MM carries a colon of its own,
-      # so the time is consumed as two fields before the rest.
+      # schedule-add:ID:HH:MM:DAYS:ACTION[:REQID] — HH:MM carries a colon of
+      # its own, so the time is consumed as two fields before the rest. The
+      # reqid is optional: the old form is still valid for callers that do not
+      # wait for an answer.
       local rest="${cmd#schedule-add:}"
       local id="${rest%%:*}"
       rest="${rest#*:}"
@@ -947,25 +959,73 @@ process_command_impl() {
       local mm="${rest%%:*}"
       rest="${rest#*:}"
       local days="${rest%%:*}"
-      local act="${rest#*:}"
+      rest="${rest#*:}"
+      local act="${rest%%:*}" reqid=""
+      [[ "$rest" == *:* ]] && reqid="${rest#*:}"
       local hm="${hh}:${mm}"
       [[ -z "$act" || "$act" == "$days" ]] && act="poweroff"
+      if [[ -n "$reqid" && ! "$reqid" =~ ^[0-9A-Za-z-]+$ ]]; then
+        log "rejected schedule-add: bad reqid '$reqid'"
+        return 0
+      fi
       if [[ ! "$id" =~ ^[0-9A-Za-z]+$ ]] || [[ ! "$days" =~ ^[1-7](,[1-7])*$ ]]; then
         log "rejected schedule-add: bad id '$id' or days '$days'"
+        request_result "$reqid" error
         return 0
       fi
       if [[ ! "$hh" =~ ^[0-9]+$ ]] || [[ ! "$mm" =~ ^[0-9]+$ ]] \
          || (( 10#$hh > 23 || 10#$mm > 59 )); then
         log "rejected schedule-add: invalid time '$hm'"
+        request_result "$reqid" error
         return 0
       fi
       if ! valid_action "$act"; then
         log "rejected schedule-add: unknown action '$act'"
+        request_result "$reqid" error
         return 0
       fi
       printf -v hm '%02d:%02d' "$((10#$hh))" "$((10#$mm))"
-      printf '%s\t%s\t%s\t%s\t-\n' "$id" "$hm" "$days" "$act" >> "$SCHEDULES_FILE"
+      # Append through a fresh private file and replace the destination with
+      # mv -fT. `>> "$SCHEDULES_FILE"` had no error check (a full or read-only
+      # state dir still logged "schedule added") and followed a symlink planted
+      # at schedules.tsv into another file. A symlink is refused outright: the
+      # row must live in this state directory, not wherever the link points.
+      if [[ -L "$SCHEDULES_FILE" ]]; then
+        log "schedule $id not added: $SCHEDULES_FILE is a symlink"
+        request_result "$reqid" error
+        return 0
+      fi
+      if [[ -e "$SCHEDULES_FILE" && ! -f "$SCHEDULES_FILE" ]]; then
+        log "schedule $id not added: $SCHEDULES_FILE is not a regular file"
+        request_result "$reqid" error
+        return 0
+      fi
+      local tmp
+      tmp=$(mktemp "$STATE_DIR/.schedules.XXXXXX") || {
+        log "schedule $id not added: cannot create a staging file"
+        request_result "$reqid" error
+        return 0
+      }
+      if [[ -f "$SCHEDULES_FILE" ]] && ! cat "$SCHEDULES_FILE" > "$tmp"; then
+        rm -f "$tmp"
+        log "schedule $id not added: could not copy the existing file"
+        request_result "$reqid" error
+        return 0
+      fi
+      if ! printf '%s\t%s\t%s\t%s\t-\n' "$id" "$hm" "$days" "$act" >> "$tmp"; then
+        rm -f "$tmp"
+        log "schedule $id not added: could not stage the new row"
+        request_result "$reqid" error
+        return 0
+      fi
+      if ! mv -fT "$tmp" "$SCHEDULES_FILE"; then
+        rm -f "$tmp"
+        log "schedule $id not added: could not replace $SCHEDULES_FILE"
+        request_result "$reqid" error
+        return 0
+      fi
       log "schedule added: $id $hm $days $act"
+      request_result "$reqid" added
       ;;
     schedule-remove:*)
       # schedule-remove:ID[:REQID]. The reqid is optional: the old two-field
@@ -1294,6 +1354,7 @@ while true; do
     fi
   else
     schedule_count
+    prune_results
     if (( SCHEDULE_N > 0 )); then timeout=30; else timeout=60; fi
   fi
   # A pending user request must be retried promptly, even from IDLE/PAUSED.

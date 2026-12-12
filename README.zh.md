@@ -210,7 +210,7 @@ cd ~/.config/omarchy/plugins/honor.shutdown-timer
 | `pause` · `resume` | 停住和继续倒计时 |
 | `snooze <分钟>` | 给正在跑的定时器加时间 |
 | `cancel` · `reset` | 取消定时器，或取消并清空动作 |
-| `schedule add\|list\|remove` | 重复定时器；`remove` 等待守护进程的回答（已触发的 `once` 会报告倒计时正在运行） |
+| `schedule add\|list\|remove` | 重复定时器；`add` 和 `remove` 等待守护进程的回答（写入失败会报错；已触发的 `once` 会报告倒计时正在运行） |
 | `history` | 最近几次运行和结果 |
 | `override echo\|off` | 空跑开关 |
 
@@ -324,9 +324,10 @@ python3 tools/contrast_report.py   # 文字对主题表面的对比度，4.5:1
   抑制状态。磁盘满不会把一次取消悄悄变成关机。
 - 计划只有在“已触发”标记保存后才武装。标记写不进去时跳过该次并在之后重试；
   第一次倒计时结束后绝不会重新武装同一次。
-- `schedule remove` 等待这次请求自己的结果（`removed` / `not-found` /
-  `already-fired` / `error`）。`once` 行可能因为已经触发而消失；这时会报告
-  倒计时正在运行，可用 `cancel` 停止。
+- `schedule add` 和 `schedule remove` 等待这次请求自己的结果。`add` 返回
+  `added` 或 `error`（`schedules.tsv` 上的符号链接会被拒绝，不会跟随）；
+  `remove` 返回 `removed` / `not-found` / `already-fired` / `error`。`once`
+  行可能因为已经触发而消失；这时会报告倒计时正在运行，可用 `cancel` 停止。
 
 ## 文件
 

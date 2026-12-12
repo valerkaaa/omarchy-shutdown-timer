@@ -81,3 +81,54 @@ On 3723076 the same test stops at the fired record:
 ```
 FAIL: firing a schedule left no fired.tsv record
 ```
+
+## 3.0.16 — the same finding on `schedule add`, and result-file leaks
+
+The finding says "schedule changes", not only `remove`. Two leftovers of the
+same class remained at `48f0da0`.
+
+### Medium — `schedule add` still inferred success from a fixed delay
+
+`control.sh:431–435` slept 0.3 s after `submit` and printed
+`Schedule added: #…` unconditionally. `daemon.sh:938–968`
+(`schedule-add:*`) appended with `printf … >> "$SCHEDULES_FILE"`, ignored the
+exit status and logged "schedule added" without proving anything reached disk.
+A full or read-only state directory therefore produced a schedule the user
+could see in the CLI and not in `schedules.tsv`. The `>>` also followed a
+symlink planted at `schedules.tsv` and wrote into its target.
+
+**Reproduction on 48f0da0.** A `mv` shim fails only when the destination is
+`schedules.tsv`; the old add does not use `mv`, so it succeeds anyway:
+
+```
+FAIL: a blocked write returned success: Schedule added: #4466452 в 23:30 Пн Вт Ср — Выключить
+```
+
+**Fix.** `schedule-add:<id>:<time>:<days>:<action>:<reqid>`; the daemon stages
+the existing file plus the new row in a private `mktemp` and commits with
+`mv -fT`, answering `added` or `error` on every return path. A symlink or
+non-regular file at `schedules.tsv` is refused before the write, so the link
+target is untouched. The CLI accepts only `added`, exits non-zero on `error`,
+and exits non-zero without printing success when no answer arrives. The old
+no-reqid command still works and gets no result.
+
+### Low — a late result file lived forever
+
+If the daemon answered after the CLI's 2 s budget, the CLI had already exited
+and its `rm -f` had nothing to remove: `results/<reqid>` stayed forever. Both
+the daemon and the CLI now run
+`find "$RESULTS_DIR" -maxdepth 1 -type f -mmin +2 -delete`. Age is the safe
+test: a result being written now has a fresh mtime, while an orphan is minutes
+old; two minutes is far outside the 2 s wait. The daemon also prunes in its
+IDLE loop, so an orphan is removed even without a later schedule command.
+
+**Verification.**
+
+```
+$ bash tests/test_schedule_result.sh
+ok - a blocked write fails and does not print Schedule added
+ok - a symlink at schedules.tsv is refused and its target is untouched
+ok - a normal add is confirmed by the daemon and the row is on disk
+ok - an orphaned result is cleaned up and no result is left behind
+test_schedule_result: all passed
+```
