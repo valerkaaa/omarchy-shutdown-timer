@@ -42,11 +42,6 @@ MODE_FILE="$STATE_DIR/daemon.mode"
 # only writer in normal operation, but a removal or an uninstall writes the
 # state directly, and the two must not interleave.
 STATE_LOCK_FILE="$STATE_DIR/state.lock"
-# Create the lock once, while the directory is writable. A state dir that goes
-# read-only afterwards (a full disk, a remount) must still let the daemon take
-# the lock and then report the failed write honestly, instead of failing to
-# lock and mistaking that for a refusal to fire.
-: >>"$STATE_LOCK_FILE" 2>/dev/null || true
 
 # The daemon is deliberately detached and survives the shell — that is what
 # makes a timer reliable across a UI restart. The same detachment means it can
@@ -142,6 +137,13 @@ if ! flock -n 200; then
   exit 0
 fi
 echo $$ > "$PID_FILE"
+# Create the state lock once, while the directory is still writable: a state dir
+# that goes read-only later (a full disk, a remount) must still let the daemon
+# take the lock and then report the failed write honestly. If even this fails,
+# say so once instead of refusing every future fire in silence.
+if ! : >>"$STATE_LOCK_FILE" 2>/dev/null; then
+  log "cannot create the state lock $STATE_LOCK_FILE — every fire will be refused until this is fixed"
+fi
 printf '%s\n' "$(build_fingerprint)" > "$FINGERPRINT_FILE"
 printf '%s\n' "$UI_MANAGED" > "$MODE_FILE"
 
@@ -359,6 +361,7 @@ notify_in()    { if [[ "$ui_lang" == "ru" ]]; then echo "через";   else ech
 status="IDLE"; action=""; time_left=0; target_time=0
 persist_warned_at=0
 pending_warned_at=0
+lock_warned_at=0
 mode=""; start_time=0; snooze_count=0; reason=""
 
 read_state() {
@@ -432,14 +435,34 @@ state_identity() {
 # nobody decided to consume while the action captured for the old one runs.
 # Every writer of state.json takes this lock, so a decision that is taken and
 # committed inside it cannot be overtaken. A hand edit with `vi` takes no lock;
-# no file-based protocol can stop that, and the identity check still refuses
-# most of it.
+# no file-based protocol can stop that, and the failing identity check still
+# refuses most of it.
+#
+# Re-entrant on purpose: a second `exec 7>>` would reopen the same fd and drop
+# the lock while the outer section is still inside it. The depth counter keeps
+# one fd and one lock.
+state_lock_depth=0
 state_lock() {
-  exec 7>>"$STATE_LOCK_FILE" || return 1
-  flock -x -w 2 7 || { exec 7>&- ; return 1; }
+  if (( state_lock_depth > 0 )); then
+    state_lock_depth=$(( state_lock_depth + 1 ))
+    return 0
+  fi
+  if ! exec 7>>"$STATE_LOCK_FILE"; then
+    return 1
+  fi
+  if ! flock -x -w 2 7; then
+    exec 7>&-
+    return 1
+  fi
+  state_lock_depth=1
   return 0
 }
-state_unlock() { exec 7>&- ; }
+state_unlock() {
+  (( state_lock_depth > 0 )) || return 0
+  state_lock_depth=$(( state_lock_depth - 1 ))
+  (( state_lock_depth == 0 )) && exec 7>&-
+  return 0
+}
 
 # Consume the one-shot only once the state is actually on disk. If the temp
 # write or the rename fails (disk full, read-only state dir), a power action
@@ -461,7 +484,13 @@ consume_one_shot() { # action state_action state_target state_status
   local ident rc=1
 
   if ! state_lock; then
-    log "NOT firing $act: the state lock $STATE_LOCK_FILE could not be taken"
+    # A lock held by another writer, or one that cannot be opened at all, turns
+    # into "the machine does not power off" if it is silent. Say it, once a
+    # minute, not once a second: the log is bounded and rotated.
+    if (( EPOCHSECONDS - lock_warned_at >= 60 )); then
+      log "NOT firing $act: the state lock $STATE_LOCK_FILE could not be taken (busy or not writable) — retrying next tick"
+      lock_warned_at=$EPOCHSECONDS
+    fi
     return 1
   fi
 

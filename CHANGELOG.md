@@ -26,11 +26,18 @@
   uses a `tail` shim to disable the plugin between the consumed state and
   `do_action()`. Both are red on 3.0.17 — no lock, no second check — and green
   here.
-- Not done, deliberately: a `generation` counter in `state.json`. Two re-arms
-  with the same status, action and deadline are indistinguishable, but firing
-  either one performs the same action at the same moment, so no wrong power
-  action follows from it; the label "identity" is honest about what it proves
-  once the check is atomic.
+- The check is documented as "the timer the gate approved", which is what it
+  proves — not a generation counter. A `generation` field in `state.json` was
+  considered and deliberately left out: two re-arms with the same status,
+  action and deadline are indistinguishable, but firing either one performs the
+  same action at the same moment, so no wrong power action follows from it.
+- The lock is re-entrant (a second `exec 7>>` would drop the lock it already
+  holds), a lock that cannot be taken refuses the fire with one log line a
+  minute instead of one per tick, and the lock file is created at startup so a
+  state dir that goes read-only later still locks and then reports the failed
+  write honestly. `tests/test_lock_fail_closed.sh` covers the third path: with
+  `state.lock` replaced by a directory the timer must not fire, must say why
+  once, and must fire as soon as the lock works again.
 
 ## 3.0.17 — the fire is bound to the timer it was decided for
 
