@@ -530,7 +530,7 @@ cmd_schedule() {
           ;;
         removed-armed)
           echo "Schedule #$id removed"
-          echo "WARNING: a countdown armed by schedule #$id is still running; run \`cancel\` to stop it" >&2
+          echo "WARNING: a scheduled countdown is already running — removing the schedule does not cancel it; run \`cancel\` to stop it" >&2
           ;;
         not-found)
           echo "ERROR: no schedule #$id" >&2

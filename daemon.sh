@@ -604,29 +604,13 @@ request_result() { # reqid word
   fi
 }
 
-# fired.tsv is the durable trace of an occurrence: id<TAB>epoch<TAB>HH:MM.
-# It is what separates "this schedule fired and its row is gone" from "there
-# never was such a schedule" after a once row removes itself. The file is
-# append-only under its own lock (the daemon's main lock stays untouched) and
-# trimmed so a daily schedule cannot grow it without bound.
-record_fired() { # id hm
-  local id="$1" hm="$2" tmp n
-  {
-    flock -x -w 2 201 || return 1
-    printf '%s\t%s\t%s\n' "$id" "$EPOCHSECONDS" "$hm" >> "$FIRED_FILE" || return 1
-    n=$(wc -l < "$FIRED_FILE" 2>/dev/null || printf '0')
-    if (( n > 50 )); then
-      tmp=$(mktemp "$STATE_DIR/.fired.XXXXXX") || return 1
-      if tail -n 50 "$FIRED_FILE" > "$tmp" && mv -fT "$tmp" "$FIRED_FILE"; then
-        :
-      else
-        rm -f "$tmp"
-        return 1
-      fi
-    fi
-  } 201>"$STATE_DIR/fired.lock"
-}
-
+# fired.tsv is the durable trace of an occurrence:
+# id<TAB>epoch<TAB>YYYY-MM-DD<TAB>HH:MM<TAB>action. It is what separates "this
+# schedule fired and its row is gone" from "there never was such a schedule"
+# after a once row removes itself. The file is append-only under its own lock
+# (the daemon's main lock stays untouched) and trimmed so a daily schedule
+# cannot grow it without bound.
+#
 # fired.tsv is internal state: a symlink or a directory there must never be
 # followed or appended through. The file is rewritten with mktemp + mv -fT, so
 # a failed write leaves the previous rows intact.
