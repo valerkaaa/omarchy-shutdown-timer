@@ -37,6 +37,9 @@ FINGERPRINT_FILE="$STATE_DIR/daemon.fingerprint"
 MODE_FILE="$STATE_DIR/daemon.mode"
 # Замок — единственная надёжная улика жизни демона (pid-файл может устареть).
 LOCK_FILE="$STATE_DIR/daemon.lock"
+# The lock that makes "read the timer, commit the decision" one step for every
+# writer of state.json; the daemon takes the same one.
+STATE_LOCK_FILE="$STATE_DIR/state.lock"
 SETTINGS_FILE="$STATE_DIR/settings.json"
 HISTORY_FILE="$STATE_DIR/history.tsv"
 SCHEDULES_FILE="$STATE_DIR/schedules.tsv"
@@ -594,11 +597,17 @@ cmd_history() {
 write_idle_state() {
   local sc=0 tmp
   [[ -f "$SCHEDULES_FILE" ]] && sc=$(grep -c . "$SCHEDULES_FILE" 2>/dev/null || true)
-  tmp=$(mktemp "$STATE_FILE.XXXXXX") || return 1
+  # Take the state lock even though no daemon is running: the daemon may start
+  # (or a fire may already be committing) between the liveness check above and
+  # this write, and the two writers must not interleave.
+  exec 8>>"$STATE_LOCK_FILE" || return 1
+  if ! flock -x -w 2 8; then exec 8>&-; return 1; fi
+  tmp=$(mktemp "$STATE_FILE.XXXXXX") || { exec 8>&-; return 1; }
   if ! printf '{"status":"IDLE","action":"","timeLeft":0,"targetTime":0,"mode":"","startTime":0,"snoozeCount":0,"reason":"","scheduleCount":%s,"dnd":false,"pid":0}\n' "${sc:-0}" > "$tmp"; then
-    rm -f "$tmp"; return 1
+    rm -f "$tmp"; exec 8>&-; return 1
   fi
-  mv -f "$tmp" "$STATE_FILE"
+  if ! mv -f "$tmp" "$STATE_FILE"; then exec 8>&-; return 1; fi
+  exec 8>&-
 }
 
 cmd_uninstall() {

@@ -1,5 +1,37 @@
 # Changelog
 
+## 3.0.18 — the fire decision is taken and committed as one step
+
+- **The identity check in `consume_one_shot()` was a check-then-write, not a
+  compare-and-swap.** 3.0.17 read `status`/`action`/`targetTime` from disk and
+  then wrote `IDLE` a few instructions later; another writer of `state.json` in
+  that gap would have had its timer erased and the action captured for the old
+  one dispatched. The read, the comparison and the write now happen under
+  `state.lock`, and every writer takes it: the daemon (`consume_one_shot`) and
+  `control.sh` (`write_idle_state`, used by `uninstall` when no daemon answers).
+  A writer that does not cooperate — a hand edit — is still refused by the
+  identity check; no file protocol can lock a text editor out.
+- **A disable or a removal that landed after `final_gate()` could still power
+  the machine off.** The check existed only in the gate, while `do_action()` ran
+  later. `consume_one_shot()` now re-checks `plugin_removed` and
+  `plugin_disabled` inside the same locked step, and `do_action()` checks once
+  more immediately before the action, so the remaining gap is a few syscalls
+  instead of the whole history/webhook path. A filesystem fact cannot be made
+  atomic with the power action itself; the honest claim is a bounded gap, not
+  zero.
+- `tests/test_consume_atomic.sh` holds the window open with a `flock` shim that
+  plays the writer reaching the lock first: it re-arms the timer with a
+  different action (the replacement must survive and nothing may fire) and then
+  disables the plugin (the action must be refused). `tests/test_do_action_guard.sh`
+  uses a `tail` shim to disable the plugin between the consumed state and
+  `do_action()`. Both are red on 3.0.17 — no lock, no second check — and green
+  here.
+- Not done, deliberately: a `generation` counter in `state.json`. Two re-arms
+  with the same status, action and deadline are indistinguishable, but firing
+  either one performs the same action at the same moment, so no wrong power
+  action follows from it; the label "identity" is honest about what it proves
+  once the check is atomic.
+
 ## 3.0.17 — the fire is bound to the timer it was decided for
 
 - **A replacement that landed inside the final checks was dispatched with the

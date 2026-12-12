@@ -38,6 +38,15 @@ LOCK_FILE="$STATE_DIR/daemon.lock"
 LOG_FILE="$STATE_DIR/daemon.log"
 FINGERPRINT_FILE="$STATE_DIR/daemon.fingerprint"
 MODE_FILE="$STATE_DIR/daemon.mode"
+# Serializes "read the timer, decide, commit the decision". The daemon is the
+# only writer in normal operation, but a removal or an uninstall writes the
+# state directly, and the two must not interleave.
+STATE_LOCK_FILE="$STATE_DIR/state.lock"
+# Create the lock once, while the directory is writable. A state dir that goes
+# read-only afterwards (a full disk, a remount) must still let the daemon take
+# the lock and then report the failed write honestly, instead of failing to
+# lock and mistaking that for a refusal to fire.
+: >>"$STATE_LOCK_FILE" 2>/dev/null || true
 
 # The daemon is deliberately detached and survives the shell — that is what
 # makes a timer reliable across a UI restart. The same detachment means it can
@@ -417,6 +426,21 @@ state_identity() {
   printf '%s|%s|%s' "$s" "$a" "$t"
 }
 
+# The state lock. A check-then-write is not a compare-and-swap: between the
+# read and the write another writer — `control.sh uninstall` writing IDLE, a
+# re-arming helper — can replace the timer, and the write then erases a timer
+# nobody decided to consume while the action captured for the old one runs.
+# Every writer of state.json takes this lock, so a decision that is taken and
+# committed inside it cannot be overtaken. A hand edit with `vi` takes no lock;
+# no file-based protocol can stop that, and the identity check still refuses
+# most of it.
+state_lock() {
+  exec 7>>"$STATE_LOCK_FILE" || return 1
+  flock -x -w 2 7 || { exec 7>&- ; return 1; }
+  return 0
+}
+state_unlock() { exec 7>&- ; }
+
 # Consume the one-shot only once the state is actually on disk. If the temp
 # write or the rename fails (disk full, read-only state dir), a power action
 # must not run: the old timer would still be on disk and a restart would fire
@@ -425,16 +449,45 @@ state_identity() {
 #
 # The timer must also still be the one the gate approved: between the gate and
 # this write the disk can change under us, and writing IDLE would erase a timer
-# nobody decided to consume (and dispatch an action against it).
+# nobody decided to consume (and dispatch an action against it). The check and
+# the write therefore happen under the state lock, in one step.
+#
+# The plugin's own files are re-checked here as well: `final_gate()` runs a
+# moment earlier, and a removal or a disable that lands after it must still
+# stop the action. This is the last point that can refuse before the power
+# action itself (which repeats the check once more).
 consume_one_shot() { # action state_action state_target state_status
   local act="$1" snap_action="$2" snap_target="$3" snap_status="$4"
-  local ident
+  local ident rc=1
+
+  if ! state_lock; then
+    log "NOT firing $act: the state lock $STATE_LOCK_FILE could not be taken"
+    return 1
+  fi
+
   ident=$(state_identity)
   if [[ "$ident" != "$snap_status|$snap_action|$snap_target" ]]; then
+    state_unlock
     log "NOT firing $act: the timer changed after the final checks ($snap_status|$snap_action|$snap_target -> $ident)"
     return 1
   fi
+  if plugin_removed; then
+    state_unlock
+    log "plugin removed before the one-shot was consumed — not firing $act"
+    return 1
+  fi
+  if plugin_disabled; then
+    state_unlock
+    log "plugin disabled before the one-shot was consumed — not firing $act"
+    return 1
+  fi
+
   if set_state "IDLE" "$act" 0 "$snap_target" "" 0 0 ""; then
+    rc=0
+  fi
+  state_unlock
+
+  if (( rc == 0 )); then
     persist_warned_at=0
     return 0
   fi
@@ -832,6 +885,15 @@ send_notification() { # urgency title body
 
 do_action() {
   local act="$1" override="$ACTION_OVERRIDE"
+  # The last moment a refusal is still possible. Removal and disable are
+  # observed from the filesystem, so no check can be atomic with the exec of
+  # the power action; this one sits immediately before it, after the state was
+  # consumed, so the remaining gap is a few syscalls rather than the whole
+  # history/webhook path.
+  if plugin_removed || plugin_disabled; then
+    log "plugin removed or disabled at the last moment — not running $act"
+    return 1
+  fi
   [[ -s "$OVERRIDE_FILE" ]] && override="$(<"$OVERRIDE_FILE")"
   if [[ -n "$override" ]]; then
     $override "$act" >>"$LOG_FILE" 2>&1 200>&- || true
