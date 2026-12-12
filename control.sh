@@ -38,8 +38,9 @@ MODE_FILE="$STATE_DIR/daemon.mode"
 # Замок — единственная надёжная улика жизни демона (pid-файл может устареть).
 LOCK_FILE="$STATE_DIR/daemon.lock"
 # The lock that makes "read the timer, commit the decision" one step for every
-# writer of state.json; the daemon takes the same one.
-STATE_LOCK_FILE="$STATE_DIR/state.lock"
+# writer of state.json: the state directory itself, the same object the daemon
+# locks. A lock *file* could be swapped for a fresh inode between the open and
+# the lock, and two writers would then hold two different locks.
 SETTINGS_FILE="$STATE_DIR/settings.json"
 HISTORY_FILE="$STATE_DIR/history.tsv"
 SCHEDULES_FILE="$STATE_DIR/schedules.tsv"
@@ -600,12 +601,12 @@ write_idle_state() {
   # Take the state lock even though no daemon is running: the daemon may start
   # (or a fire may already be committing) between the liveness check above and
   # this write, and the two writers must not interleave.
-  exec 8>>"$STATE_LOCK_FILE" || return 1
+  exec 8<"$STATE_DIR" || return 1
   if ! flock -x -w 2 8; then exec 8>&-; return 1; fi
-  # `flock` locks inodes, not pathnames: the file we locked must still be the
-  # file at the path, and it must still be ours, or another process can be
-  # inside its own critical section while we write.
-  if [[ "$(stat -Lc '%u:%d:%i' /proc/self/fd/8 2>/dev/null)" != "$(stat -Lc '%u:%d:%i' "$STATE_LOCK_FILE" 2>/dev/null)" ]]; then
+  # The directory we locked must still be the directory at the path, and it must
+  # still be ours, or another process can be inside its own critical section
+  # while we write.
+  if [[ "$(stat -Lc '%u:%d:%i' /proc/self/fd/8 2>/dev/null)" != "$(stat -Lc '%u:%d:%i' "$STATE_DIR" 2>/dev/null)" ]]; then
     exec 8>&-; return 1
   fi
   tmp=$(mktemp "$STATE_FILE.XXXXXX") || { exec 8>&-; return 1; }

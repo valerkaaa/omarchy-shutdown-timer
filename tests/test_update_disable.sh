@@ -24,10 +24,22 @@ ok()  { echo "  ok   $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL $1"; fail=$((fail + 1)); }
 
 cleanup() {
-  local p
+  local p i
   for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
   pkill -f "$TMP/p[0-9]/daemon.sh" 2>/dev/null || true
-  rm -rf "$TMP"
+  # `kill -9` returns before the kernel reaps the process, and a daemon still
+  # inside a write can recreate a file (its log, a state temp) after the first
+  # `rm -rf` — the next one then reports "directory not empty". Wait for the
+  # processes to be gone, then delete, retrying while something still lands.
+  # A leftover directory is our own scratch space, never a test verdict.
+  for ((i = 0; i < 20; i++)); do
+    pkill -0 -f "$TMP/p[0-9]/daemon.sh" 2>/dev/null || break
+    sleep 0.1
+  done
+  for ((i = 0; i < 10; i++)); do
+    rm -rf "$TMP" 2>/dev/null && break
+    sleep 0.2
+  done
 }
 trap cleanup EXIT
 

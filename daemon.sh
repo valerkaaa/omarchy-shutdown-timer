@@ -38,10 +38,13 @@ LOCK_FILE="$STATE_DIR/daemon.lock"
 LOG_FILE="$STATE_DIR/daemon.log"
 FINGERPRINT_FILE="$STATE_DIR/daemon.fingerprint"
 MODE_FILE="$STATE_DIR/daemon.mode"
-# Serializes "read the timer, decide, commit the decision". The daemon is the
-# only writer in normal operation, but a removal or an uninstall writes the
-# state directly, and the two must not interleave.
-STATE_LOCK_FILE="$STATE_DIR/state.lock"
+# Serializes "read the timer, decide, commit the decision". The object is the
+# state *directory* itself, not a lock file inside it: `flock` serializes inodes,
+# so a lock file can be swapped for a fresh inode between the open and the lock
+# and two processes end up holding two different "locks". A non-empty directory
+# cannot be replaced that way — it can only be moved, which moves state.json out
+# of the agreed location for every writer at once — and an fd on it is a stable
+# object both writers can share.
 
 # The daemon is deliberately detached and survives the shell — that is what
 # makes a timer reliable across a UI restart. The same detachment means it can
@@ -141,6 +144,15 @@ if ! command -v flock >/dev/null 2>&1; then
   printf 'shutdown-timer: flock (util-linux) is missing from PATH — the daemon cannot start\n' >&2
   exit 1
 fi
+# `command -v` proves the name resolves, not that the binary works: a broken or
+# unexecutable flock fails the singleton lock below exactly like a held lock, and
+# the daemon would exit 0 with "another instance holds the lock". Probe it on an
+# fd that belongs to nobody else.
+if ! ( exec 9</dev/null; flock -n 9 ) 2>/dev/null; then
+  log "flock is present at $(command -v flock) but does not work — refusing to start"
+  printf 'shutdown-timer: flock at %s does not work — the daemon cannot start\n' "$(command -v flock)" >&2
+  exit 1
+fi
 
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
@@ -148,13 +160,6 @@ if ! flock -n 200; then
   exit 0
 fi
 echo $$ > "$PID_FILE"
-# Create the state lock once, while the directory is still writable: a state dir
-# that goes read-only later (a full disk, a remount) must still let the daemon
-# take the lock and then report the failed write honestly. If even this fails,
-# say so once instead of refusing every future fire in silence.
-if ! : >>"$STATE_LOCK_FILE" 2>/dev/null; then
-  log "cannot create the state lock $STATE_LOCK_FILE — every fire will be refused until this is fixed"
-fi
 printf '%s\n' "$(build_fingerprint)" > "$FINGERPRINT_FILE"
 printf '%s\n' "$UI_MANAGED" > "$MODE_FILE"
 
@@ -392,7 +397,7 @@ read_state() {
 # The daemon is the only writer of state.json in normal operation: every
 # set_state call below runs in this process, one tick at a time. The single
 # exception is `control.sh write_idle_state()` (the uninstall path, used when no
-# daemon answers), and it takes STATE_LOCK_FILE exactly like
+# daemon answers), and it takes the same directory lock exactly like
 # `consume_one_shot()` does. A new write path must take that lock too, or it can
 # erase a decision that is being taken and dispatch an action against a timer
 # nobody consumed.
@@ -459,15 +464,14 @@ state_identity() {
 # Re-entrant on purpose: a second `exec 7>>` would reopen the same fd and drop
 # the lock while the outer section is still inside it. The depth counter keeps
 # one fd and one lock.
-# `flock` serializes inodes, not pathnames. If state.lock is replaced between
-# the open and the lock, two processes can each hold "the" lock on a different
-# inode and both believe they own the state. Compare what fd 7 actually is
-# (owner, device, inode) with what the path resolves to now; the file must also
-# still be ours, not a stranger's.
+# The object we lock is the state directory; this verifies that the fd really is
+# that object (owner, device, inode) and not a directory someone moved out of the
+# way. Locking a directory cannot be split by replacing a pathname the way a lock
+# file can; this check covers the remaining replacement: moving the directory.
 state_lock_id_ok() {
   local held path_now
   held=$(stat -Lc '%u:%d:%i' /proc/self/fd/7 2>/dev/null) || return 1
-  path_now=$(stat -Lc '%u:%d:%i' "$STATE_LOCK_FILE" 2>/dev/null) || return 1
+  path_now=$(stat -Lc '%u:%d:%i' "$STATE_DIR" 2>/dev/null) || return 1
   [[ "$held" == "$path_now" && "$held" == "$EUID:"* ]]
 }
 
@@ -477,7 +481,7 @@ state_lock() {
     state_lock_depth=$(( state_lock_depth + 1 ))
     return 0
   fi
-  if ! exec 7>>"$STATE_LOCK_FILE"; then
+  if ! exec 7<"$STATE_DIR"; then
     return 1
   fi
   if ! flock -x -w 2 7; then
@@ -524,9 +528,9 @@ consume_one_shot() { # action state_action state_target state_status
     # is silent. Say it, once a minute, not once a second: the log is bounded.
     if (( EPOCHSECONDS - lock_warned_at >= 60 )); then
       if (( lrc == 2 )); then
-        log "NOT firing $act: $STATE_LOCK_FILE was replaced while the lock was being taken — refusing to treat another process's lock as ours"
+        log "NOT firing $act: the state lock ($STATE_DIR) is not the directory this process locked — refusing to treat another process's lock as ours"
       else
-        log "NOT firing $act: the state lock $STATE_LOCK_FILE could not be taken (busy or not writable) — retrying next tick"
+        log "NOT firing $act: the state lock ($STATE_DIR) could not be taken (busy or not readable) — retrying next tick"
       fi
       lock_warned_at=$EPOCHSECONDS
     fi
@@ -555,7 +559,7 @@ consume_one_shot() { # action state_action state_target state_status
   if ! state_lock_id_ok; then
     state_unlock
     if (( EPOCHSECONDS - lock_warned_at >= 60 )); then
-      log "NOT firing $act: $STATE_LOCK_FILE changed between the lock and the write — refusing"
+      log "NOT firing $act: the state lock ($STATE_DIR) changed between the lock and the write — refusing"
       lock_warned_at=$EPOCHSECONDS
     fi
     return 1

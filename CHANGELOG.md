@@ -1,5 +1,40 @@
 # Changelog
 
+## 3.0.20 — the lock is the state directory, and flock is probed, not just found
+
+- **`command -v flock` proved the name, not the binary.** 3.0.19 refused to start
+  when `flock` was missing, but a present and broken (or non-executable) `flock`
+  failed the singleton lock exactly like a held one and the daemon exited 0 as
+  "another instance". It now probes the binary (`flock -n` on an fd on
+  `/dev/null`) and refuses to start with the path it found and a non-zero
+  status.
+- **`flock` locks inodes, not pathnames, so the lock object is no longer a
+  file.** 3.0.19 first locked `state.lock` and re-checked its owner/device/inode
+  right before the `IDLE` write. That check can only narrow the window: a swap
+  landing after the last check still splits the lock — the daemon writes under
+  the inode it holds while a second process locks the fresh one at the path.
+  The lock is now taken on the **state directory** (`exec 7<"$STATE_DIR"` plus
+  `flock`), the same object `control.sh` locks on fd 8. A non-empty directory
+  cannot be replaced by an atomic rename the way a lock file can, so the window
+  is gone rather than narrowed; `state_lock_id_ok()` still verifies the fd is
+  that directory and still belongs to this user, and refuses the fire when the
+  directory itself was moved out from under the daemon.
+  `tests/test_lock_mutual_exclusion.sh` holds the lock from another process and
+  shows the timer refuses and then fires when it is released (red on 3.0.19 /
+  `8d11dca`: fires while the lock is held). `tests/test_lock_late_swap.sh`
+  replaces the old `state.lock` on every attempt: the timer must fire exactly
+  once and log no refusal (red on 3.0.19 / `8d11dca`: refuses forever, a stuck
+  timer). The narrow `test_lock_inode_swap.sh` from 3.0.19 is gone with the file
+  lock it tested.
+- Test hygiene: `tests/test_update_disable.sh` waits for its daemons to be
+  reaped before `rm -rf`, so a cleanup race no longer prints "directory not
+  empty" after a green run.
+- The single-writer model is now written next to `write_state()`: the daemon is
+  the only writer in normal operation, `control.sh write_idle_state()` is the
+  documented exception and takes the same lock, and any new write path must take
+  it too. That is the assumption the lock's guarantee rests on, stated rather
+  than implied.
+
 ## 3.0.19 — flock is a declared dependency, and the lock cannot be swapped
 
 - **`flock` was an undeclared hard dependency.** Without it the first
