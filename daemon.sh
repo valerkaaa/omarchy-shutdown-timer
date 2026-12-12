@@ -24,6 +24,8 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/plugins/shutdown-timer"
 mkdir -p "$STATE_DIR"
 
 STATE_FILE="$STATE_DIR/state.json"
+RESULTS_DIR="$STATE_DIR/results"
+FIRED_FILE="$STATE_DIR/fired.tsv"
 FADE_BRIGHTNESS="$STATE_DIR/fade.brightness"
 FADE_VOLUME="$STATE_DIR/fade.volume"
 HISTORY_FILE="$STATE_DIR/history.tsv"
@@ -556,6 +558,54 @@ days_match() { # days-spec ; true if today matches
   return 1
 }
 
+# A result file is the daemon's answer to one concrete CLI request. The CLI
+# cannot infer success from the row disappearing: a one-shot row disappears
+# when it fires too, and that arms a countdown. The name is the reqid the CLI
+# generated; an empty reqid means an older caller that does not wait, so there
+# is nobody to answer.
+request_result() { # reqid word
+  local reqid="${1:-}" word="${2:-}"
+  [[ -n "$reqid" ]] || return 0
+  # The reqid becomes a filename. The CLI only emits [0-9A-Za-z-], and a
+  # command channel shared by the user's own processes must not be able to
+  # traverse out of results/.
+  [[ "$reqid" =~ ^[0-9A-Za-z-]+$ ]] || { log "refusing result for a bad reqid '$reqid'"; return 1; }
+  mkdir -p -m 700 "$RESULTS_DIR" || return 1
+  local tmp
+  tmp=$(mktemp "$RESULTS_DIR/.result.XXXXXX") || return 1
+  if ! printf '%s\n' "$word" > "$tmp" || ! mv -fT "$tmp" "$RESULTS_DIR/$reqid"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# fired.tsv is the durable trace of an occurrence: id<TAB>epoch<TAB>HH:MM.
+# It is what separates "this schedule fired and its row is gone" from "there
+# never was such a schedule" after a once row removes itself. The file is
+# append-only under its own lock (the daemon's main lock stays untouched) and
+# trimmed so a daily schedule cannot grow it without bound.
+record_fired() { # id hm
+  local id="$1" hm="$2" tmp n
+  {
+    flock -x -w 2 201 || return 1
+    printf '%s\t%s\t%s\n' "$id" "$EPOCHSECONDS" "$hm" >> "$FIRED_FILE" || return 1
+    n=$(wc -l < "$FIRED_FILE" 2>/dev/null || printf '0')
+    if (( n > 50 )); then
+      tmp=$(mktemp "$STATE_DIR/.fired.XXXXXX") || return 1
+      if tail -n 50 "$FIRED_FILE" > "$tmp" && mv -fT "$tmp" "$FIRED_FILE"; then
+        :
+      else
+        rm -f "$tmp"
+        return 1
+      fi
+    fi
+  } 201>"$STATE_DIR/fired.lock"
+}
+
+schedule_was_fired() { # id
+  [[ -s "$FIRED_FILE" ]] && grep -q "^$1"$'\t' "$FIRED_FILE"
+}
+
 check_schedules() {
   [[ -f "$SCHEDULES_FILE" ]] || return 0
   [[ "$status" == "IDLE" ]] || return 0
@@ -600,6 +650,11 @@ check_schedules() {
     if set_state "COUNTDOWN_SCHED" "$act" "$overlay_seconds" "$((now + overlay_seconds))" "schedule" "$now" 0 ""; then
       append_history "scheduled" "$act"
       log "schedule $id fired ($hm $days $act)"
+      # Durable proof that this occurrence fired, written before a once row is
+      # removed: the row disappearing is then explainable, and `schedule
+      # remove` can say "already fired" instead of "not found" or, worse,
+      # "removed" while the countdown it armed is still running.
+      record_fired "$id" "$hm" || log "schedule $id fired but the fired record could not be written"
       # `once` is a single occurrence, not a weekly weekday: drop the row after
       # it has fired (the stamp already prevents a second fire if this fails).
       if [[ "$days" == "once" ]]; then
@@ -913,23 +968,40 @@ process_command_impl() {
       log "schedule added: $id $hm $days $act"
       ;;
     schedule-remove:*)
-      local id="${cmd#schedule-remove:}"
+      # schedule-remove:ID[:REQID]. The reqid is optional: the old two-field
+      # form is still valid for scripts that do not wait for an answer.
+      local rest="${cmd#schedule-remove:}"
+      local id="${rest%%:*}" reqid=""
+      [[ "$rest" == *:* ]] && reqid="${rest#*:}"
+      if [[ -n "$reqid" && ! "$reqid" =~ ^[0-9A-Za-z-]+$ ]]; then
+        log "rejected schedule-remove: bad reqid '$reqid'"
+        return 0
+      fi
       # `grep -v "^$id<TAB>"` would read a hand-written id like `.*` as a
       # regular expression and delete every schedule, so the id must be plain.
       if [[ -n "$id" && ! "$id" =~ ^[0-9A-Za-z]+$ ]]; then
         log "rejected schedule-remove: bad id '$id'"
+        request_result "$reqid" error
         return 0
       fi
       if [[ -z "$id" ]]; then
         log "rejected schedule-remove: empty id"
+        request_result "$reqid" error
         return 0
       fi
-      if [[ ! -f "$SCHEDULES_FILE" ]]; then
-        log "schedule $id not removed: no $SCHEDULES_FILE"
+      if [[ -f "$SCHEDULES_FILE" ]] && grep -q "^$id"$'	' "$SCHEDULES_FILE"; then
+        : # present: go on to remove it
+      elif schedule_was_fired "$id"; then
+        # The row is gone because this occurrence fired (a once row removes
+        # itself), and a countdown may be counting down right now. Saying
+        # "removed" here is the one answer that can let a user walk away from
+        # a machine that is about to power off.
+        log "schedule $id not removed: already fired"
+        request_result "$reqid" already-fired
         return 0
-      fi
-      if ! grep -q "^$id"$'	' "$SCHEDULES_FILE"; then
+      else
         log "schedule $id not removed: not in $SCHEDULES_FILE"
+        request_result "$reqid" not-found
         return 0
       fi
       # A fresh private staging file. The old code wrote the fixed
@@ -939,6 +1011,7 @@ process_command_impl() {
       local tmp rc=0
       tmp=$(mktemp "$STATE_DIR/.schedules.XXXXXX") || {
         log "schedule $id not removed: cannot create a staging file"
+        request_result "$reqid" error
         return 0
       }
       grep -v "^$id"$'	' "$SCHEDULES_FILE" > "$tmp" || rc=$?
@@ -947,14 +1020,17 @@ process_command_impl() {
       if (( rc > 1 )); then
         rm -f "$tmp"
         log "schedule $id not removed: could not stage the new file"
+        request_result "$reqid" error
         return 0
       fi
       if ! mv -fT "$tmp" "$SCHEDULES_FILE"; then
         rm -f "$tmp"
         log "schedule $id not removed: could not replace $SCHEDULES_FILE"
+        request_result "$reqid" error
         return 0
       fi
       log "schedule removed: $id"
+      request_result "$reqid" removed
       ;;
     ping) : ;;
     *) log "unknown command: $cmd" ;;

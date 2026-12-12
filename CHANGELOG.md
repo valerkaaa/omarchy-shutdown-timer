@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.0.15 — schedule removal answers the request, not the file
+
+- **A schedule removal could report success while a shutdown was counting
+  down.** The CLI printed "Schedule #id removed" when the row was gone after a
+  fixed 0.3 s delay. A `once` row also disappears when it fires, and firing
+  arms `COUNTDOWN_SCHED`, so "the row is gone" could mean "the machine is about
+  to power off". The CLI now sends a request id (`schedule-remove:<id>:<reqid>`)
+  and waits up to 2 s for a result from the daemon: `removed`, `not-found`,
+  `already-fired` or `error`. No answer is an error, never a success. The old
+  two-field command still works for scripts that do not wait.
+  `daemon.sh` writes the result atomically in `$STATE_DIR/results/` and answers
+  every return path of the removal branch, including a bad/empty id, a missing
+  file, a failed staging write and a failed replacement.
+- **A fired schedule left no record.** `once` removes its row when it fires,
+  which made "already fired" indistinguishable from "never existed". The
+  daemon now appends `id<TAB>epoch<TAB>HH:MM` to `$STATE_DIR/fired.tsv` before
+  removing the row (append under its own `flock`, trimmed to the last 50
+  entries). A removal for an absent row consults `fired.tsv`: a known id is
+  `already-fired`, anything else is `not-found`.
+  `tests/test_schedule_remove.sh` drives the CLI: a normal removal, an
+  already-fired `once` schedule, an unknown id, a stopped daemon (bounded wait,
+  no false success), and no result files left behind. It fails on 3723076 at
+  the fired record and passes here.
+
 ## 3.0.14 — a schedule removal that lied
 
 - **Removing a schedule could report success and leave it armed.** The removal

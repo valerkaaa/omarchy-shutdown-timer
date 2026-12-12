@@ -41,6 +41,7 @@ LOCK_FILE="$STATE_DIR/daemon.lock"
 SETTINGS_FILE="$STATE_DIR/settings.json"
 HISTORY_FILE="$STATE_DIR/history.tsv"
 SCHEDULES_FILE="$STATE_DIR/schedules.tsv"
+RESULTS_DIR="$STATE_DIR/results"
 
 WEEKDAYS_RU=(Пн Вт Ср Чт Пт Сб Вс)
 WEEKDAYS_EN=(Mon Tue Wed Thu Fri Sat Sun)
@@ -443,20 +444,50 @@ cmd_schedule() {
       ;;
     remove)
       local id="${1:? schedule remove <id>}"; id="${id#\#}"
+      # The daemon owns schedules.tsv: the row disappearing is not proof of a
+      # removal. A one-shot row also disappears when it fires, and that leaves
+      # a countdown armed. Ask for a result specific to this request.
+      if [[ ! "$id" =~ ^[0-9A-Za-z]+$ ]]; then
+        echo "ERROR: bad schedule id" >&2
+        return 1
+      fi
       ensure_daemon || return 1
-      # Do not print "removed" for a schedule that was never there: the daemon
-      # reports a failed removal in its log, but the CLI is what the user sees.
-      if [[ -f "$SCHEDULES_FILE" ]] && ! grep -q "^$id"$'\t' "$SCHEDULES_FILE"; then
-        echo "ERROR: no schedule #$id" >&2
+      local reqid="$$-${EPOCHSECONDS}-${RANDOM}" result="" i
+      if ! mkdir -p -m 700 "$RESULTS_DIR"; then
+        echo "ERROR: cannot create $RESULTS_DIR" >&2
         return 1
       fi
-      submit "schedule-remove:$id" || return 1
-      sleep 0.3
-      if [[ -f "$SCHEDULES_FILE" ]] && grep -q "^$id"$'\t' "$SCHEDULES_FILE"; then
-        echo "ERROR: schedule #$id was not removed (the daemon could not rewrite the file)" >&2
-        return 1
-      fi
-      echo "Schedule #$id removed"
+      submit "schedule-remove:${id}:${reqid}" || return 1
+      # 40 * 0.05 s: long enough for a busy daemon to drain the queue, short
+      # enough that a dead one does not turn the CLI into a hang. No answer is
+      # a failure, never a success.
+      for ((i = 0; i < 40; i++)); do
+        if [[ -f "$RESULTS_DIR/$reqid" ]]; then result=$(<"$RESULTS_DIR/$reqid"); break; fi
+        sleep 0.05
+      done
+      rm -f "$RESULTS_DIR/$reqid"
+      case "$result" in
+        removed)
+          echo "Schedule #$id removed"
+          ;;
+        not-found)
+          echo "ERROR: no schedule #$id" >&2
+          return 1
+          ;;
+        already-fired)
+          echo "ERROR: schedule #$id already fired — a countdown is running; run \`cancel\` to stop it" >&2
+          echo "ERROR: the shutdown is still armed" >&2
+          return 1
+          ;;
+        error)
+          echo "ERROR: schedule #$id was not removed (the daemon could not rewrite the file)" >&2
+          return 1
+          ;;
+        *)
+          echo "ERROR: the daemon did not answer — schedule #$id may still be armed; run \`cancel\` if a countdown is running" >&2
+          return 1
+          ;;
+      esac
       ;;
     *) echo "Usage: $0 schedule {add <HH:MM> <days> [action]|list|remove <id>}" >&2; exit 1 ;;
   esac
