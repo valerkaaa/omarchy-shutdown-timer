@@ -131,6 +131,17 @@ log() {
 
 # ---------- single instance ----------
 
+# util-linux's flock is not optional here: it is the single-instance guard and
+# the state lock. Without it the first `flock -n 200` fails as "command not
+# found", which the `if !` below reads as "another instance holds the lock" —
+# the daemon exits 0 with a wrong reason and the timer silently stops being
+# served. Say what is missing, and exit non-zero.
+if ! command -v flock >/dev/null 2>&1; then
+  log "flock (util-linux) is missing from PATH — refusing to start, the timer cannot be served safely without it"
+  printf 'shutdown-timer: flock (util-linux) is missing from PATH — the daemon cannot start\n' >&2
+  exit 1
+fi
+
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
   log "another instance holds the lock, exiting"
@@ -378,6 +389,13 @@ read_state() {
   [[ $raw =~ \"reason\":\ *\"([^\"]*)\" ]]      && reason="${BASH_REMATCH[1]}"     || reason=""
 }
 
+# The daemon is the only writer of state.json in normal operation: every
+# set_state call below runs in this process, one tick at a time. The single
+# exception is `control.sh write_idle_state()` (the uninstall path, used when no
+# daemon answers), and it takes STATE_LOCK_FILE exactly like
+# `consume_one_shot()` does. A new write path must take that lock too, or it can
+# erase a decision that is being taken and dispatch an action against a timer
+# nobody consumed.
 state_line=""
 write_state() {
   local line r
@@ -441,6 +459,18 @@ state_identity() {
 # Re-entrant on purpose: a second `exec 7>>` would reopen the same fd and drop
 # the lock while the outer section is still inside it. The depth counter keeps
 # one fd and one lock.
+# `flock` serializes inodes, not pathnames. If state.lock is replaced between
+# the open and the lock, two processes can each hold "the" lock on a different
+# inode and both believe they own the state. Compare what fd 7 actually is
+# (owner, device, inode) with what the path resolves to now; the file must also
+# still be ours, not a stranger's.
+state_lock_id_ok() {
+  local held path_now
+  held=$(stat -Lc '%u:%d:%i' /proc/self/fd/7 2>/dev/null) || return 1
+  path_now=$(stat -Lc '%u:%d:%i' "$STATE_LOCK_FILE" 2>/dev/null) || return 1
+  [[ "$held" == "$path_now" && "$held" == "$EUID:"* ]]
+}
+
 state_lock_depth=0
 state_lock() {
   if (( state_lock_depth > 0 )); then
@@ -453,6 +483,10 @@ state_lock() {
   if ! flock -x -w 2 7; then
     exec 7>&-
     return 1
+  fi
+  if ! state_lock_id_ok; then
+    exec 7>&-
+    return 2
   fi
   state_lock_depth=1
   return 0
@@ -481,14 +515,19 @@ state_unlock() {
 # action itself (which repeats the check once more).
 consume_one_shot() { # action state_action state_target state_status
   local act="$1" snap_action="$2" snap_target="$3" snap_status="$4"
-  local ident rc=1
+  local ident rc=1 lrc=0
 
-  if ! state_lock; then
-    # A lock held by another writer, or one that cannot be opened at all, turns
-    # into "the machine does not power off" if it is silent. Say it, once a
-    # minute, not once a second: the log is bounded and rotated.
+  state_lock; lrc=$?
+  if (( lrc != 0 )); then
+    # A lock held by another writer, one that cannot be opened, or one whose
+    # file was swapped under us turns into "the machine does not power off" if it
+    # is silent. Say it, once a minute, not once a second: the log is bounded.
     if (( EPOCHSECONDS - lock_warned_at >= 60 )); then
-      log "NOT firing $act: the state lock $STATE_LOCK_FILE could not be taken (busy or not writable) — retrying next tick"
+      if (( lrc == 2 )); then
+        log "NOT firing $act: $STATE_LOCK_FILE was replaced while the lock was being taken — refusing to treat another process's lock as ours"
+      else
+        log "NOT firing $act: the state lock $STATE_LOCK_FILE could not be taken (busy or not writable) — retrying next tick"
+      fi
       lock_warned_at=$EPOCHSECONDS
     fi
     return 1
@@ -508,6 +547,17 @@ consume_one_shot() { # action state_action state_target state_status
   if plugin_disabled; then
     state_unlock
     log "plugin disabled before the one-shot was consumed — not firing $act"
+    return 1
+  fi
+
+  # The path can still be swapped between taking the lock and the write, and the
+  # write is the moment that matters: verify once more, immediately before it.
+  if ! state_lock_id_ok; then
+    state_unlock
+    if (( EPOCHSECONDS - lock_warned_at >= 60 )); then
+      log "NOT firing $act: $STATE_LOCK_FILE changed between the lock and the write — refusing"
+      lock_warned_at=$EPOCHSECONDS
+    fi
     return 1
   fi
 

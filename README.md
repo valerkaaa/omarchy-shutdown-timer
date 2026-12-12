@@ -193,7 +193,10 @@ finds its history. Delete it by hand for a full reset.
 ### Dependencies
 
 Nothing beyond a stock Omarchy: `bash`, `jq`-free parsing, and the system's
-`systemctl` (or `omarchy system`) for the power action. `systemd-inhibit`,
+`systemctl` (or `omarchy system`) for the power action. `flock` from
+`util-linux` is **required** — it is the single-instance guard and the lock
+around the state write; the daemon refuses to start, with a message, if it is
+missing. `systemd-inhibit`,
 `upower`, `brightnessctl` and `wpctl` are used opportunistically — the daemon
 runs without them. `curl` is needed only when you set `webhookUrl`. The overlay
 uses the shell's own `qs.Ui` components.

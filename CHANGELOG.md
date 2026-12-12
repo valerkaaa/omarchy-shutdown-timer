@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.0.19 — flock is a declared dependency, and the lock cannot be swapped
+
+- **`flock` was an undeclared hard dependency.** Without it the first
+  `flock -n 200` failed as "command not found", the `if !` read that as "another
+  instance holds the lock", and the daemon exited 0 with a wrong reason — a
+  healthy-looking start with no timer behind it. `daemon.sh` now checks
+  `command -v flock` before anything else, names the missing package on stderr
+  and in the log, and exits 1. README (en/ru) lists `flock`/`util-linux` as
+  required. `tests/test_flock_missing.sh` starts the daemon with a PATH that has
+  no `flock`: red on 3.0.18 / `e7f6a82` (exit 0), green here (exit 1 with the reason).
+- **`flock` locks inodes, not pathnames.** A `state.lock` replaced between the
+  open and the lock lets two processes hold "the" lock on different inodes.
+  `state_lock_id_ok()` compares owner, device and inode of fd 7 with the path
+  after taking the lock, and again immediately before the `IDLE` write; a
+  mismatch refuses the fire and says so. The file must also still be owned by
+  this user. `tests/test_lock_inode_swap.sh` swaps the path on every attempt:
+  nothing may fire while it moves, and the same timer must fire once it stops —
+  a refusal is not a stuck timer.
+- The single-writer model is now written next to `write_state()`: the daemon is
+  the only writer in normal operation, `control.sh write_idle_state()` is the
+  documented exception and takes the same lock, and any new write path must take
+  it too. That is the assumption the lock's guarantee rests on, stated rather
+  than implied.
+
 ## 3.0.18 — the fire decision is taken and committed as one step
 
 - **The identity check in `consume_one_shot()` was a check-then-write, not a
@@ -38,7 +62,6 @@
   write honestly. `tests/test_lock_fail_closed.sh` covers the third path: with
   `state.lock` replaced by a directory the timer must not fire, must say why
   once, and must fire as soon as the lock works again.
-
 ## 3.0.17 — the fire is bound to the timer it was decided for
 
 - **A replacement that landed inside the final checks was dispatched with the

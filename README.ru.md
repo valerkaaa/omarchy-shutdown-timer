@@ -192,7 +192,9 @@ omarchy plugin remove honor.shutdown-timer   # удалить (файлы + за
 ### Зависимости
 
 Ничего сверх штатной Omarchy: `bash`, разбор без `jq`, системный `systemctl`
-(или `omarchy system`) для действия питания. `systemd-inhibit`, `upower`,
+(или `omarchy system`) для действия питания. `flock` из `util-linux` **обязателен**:
+это и защита от второго экземпляра, и замок вокруг записи состояния; без него
+демон не стартует и говорит об этом. `systemd-inhibit`, `upower`,
 `brightnessctl` и `wpctl` — по возможности, демон работает и без них. `curl`
 нужен только при заданном `webhookUrl`. Оверлей использует компоненты `qs.Ui`
 самого шелла.

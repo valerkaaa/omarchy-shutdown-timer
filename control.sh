@@ -602,6 +602,12 @@ write_idle_state() {
   # this write, and the two writers must not interleave.
   exec 8>>"$STATE_LOCK_FILE" || return 1
   if ! flock -x -w 2 8; then exec 8>&-; return 1; fi
+  # `flock` locks inodes, not pathnames: the file we locked must still be the
+  # file at the path, and it must still be ours, or another process can be
+  # inside its own critical section while we write.
+  if [[ "$(stat -Lc '%u:%d:%i' /proc/self/fd/8 2>/dev/null)" != "$(stat -Lc '%u:%d:%i' "$STATE_LOCK_FILE" 2>/dev/null)" ]]; then
+    exec 8>&-; return 1
+  fi
   tmp=$(mktemp "$STATE_FILE.XXXXXX") || { exec 8>&-; return 1; }
   if ! printf '{"status":"IDLE","action":"","timeLeft":0,"targetTime":0,"mode":"","startTime":0,"snoozeCount":0,"reason":"","scheduleCount":%s,"dnd":false,"pid":0}\n' "${sc:-0}" > "$tmp"; then
     rm -f "$tmp"; exec 8>&-; return 1
