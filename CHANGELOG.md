@@ -1,5 +1,30 @@
 # Changelog
 
+## 3.0.17 — the fire is bound to the timer it was decided for
+
+- **A replacement that landed inside the final checks was dispatched with the
+  previous timer's action.** `final_gate()` re-read the state after
+  `drain_control` but compared only an `ACTIVE` deadline, so a request drained
+  there could rewrite the timer — a new `set`, or a journaled request that
+  arrived late and was turned into a fresh `COUNTDOWN` window by
+  `apply_pending_request` — while the action captured before the drain fired
+  anyway. Both branches now take a snapshot of `status`/`action`/`targetTime`
+  before the process, inhibitor and battery guards and pass it to
+  `final_gate()`; any difference (including a `COUNTDOWN` with a deadline still
+  ahead) logs `timer changed during the final checks (…) — re-evaluating` and
+  re-evaluates on the next tick with the new action and the new deadline.
+- **`consume_one_shot()` now verifies the disk before writing `IDLE`.** Between
+  the gate and the consuming write the state file can still change; a timer that
+  is no longer the one the gate approved must not be erased and dispatched.
+  The helper re-reads `status`/`action`/`targetTime` through `state_identity()`
+  and refuses with `NOT firing <act>: the timer changed after the final checks`.
+- `tests/test_final_gate_identity.sh` reproduces the review scenario: a poweroff
+  counting down, a `reboot` replacement stuck in the pending journal behind a
+  blocked state write, and the journal released inside the final checks once its
+  own deadline has passed. On 3.0.16 the daemon logged `firing poweroff`
+  instantly and consumed the fresh window; 3.0.17 logs the re-evaluation and
+  fires `reboot` when that window ends.
+
 ## 3.0.16 — schedule changes answer on the add path too
 
 - **`schedule add` reported success without confirmation.** `daemon.sh` did

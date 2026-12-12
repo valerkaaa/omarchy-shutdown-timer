@@ -406,14 +406,35 @@ set_state() {
   write_state
 }
 
+# The identity of the timer on disk: status|action|targetTime, read fresh and
+# without touching the in-memory view (read_state would overwrite it).
+state_identity() {
+  local raw="" s="IDLE" a="" t=0
+  [[ -f "$STATE_FILE" ]] && raw=$(<"$STATE_FILE")
+  [[ $raw =~ \"status\":\ *\"([A-Z_]+)\" ]]  && s="${BASH_REMATCH[1]}"
+  [[ $raw =~ \"action\":\ *\"([a-z]*)\" ]]   && a="${BASH_REMATCH[1]}"
+  [[ $raw =~ \"targetTime\":\ *(-?[0-9]+) ]] && t="${BASH_REMATCH[1]}"
+  printf '%s|%s|%s' "$s" "$a" "$t"
+}
+
 # Consume the one-shot only once the state is actually on disk. If the temp
 # write or the rename fails (disk full, read-only state dir), a power action
 # must not run: the old timer would still be on disk and a restart would fire
 # it again. The caller retries on the next tick; the failure is logged once a
 # minute, not once a second.
-consume_one_shot() { # action target
-  local act="$1" target="$2"
-  if set_state "IDLE" "$act" 0 "$target" "" 0 0 ""; then
+#
+# The timer must also still be the one the gate approved: between the gate and
+# this write the disk can change under us, and writing IDLE would erase a timer
+# nobody decided to consume (and dispatch an action against it).
+consume_one_shot() { # action state_action state_target state_status
+  local act="$1" snap_action="$2" snap_target="$3" snap_status="$4"
+  local ident
+  ident=$(state_identity)
+  if [[ "$ident" != "$snap_status|$snap_action|$snap_target" ]]; then
+    log "NOT firing $act: the timer changed after the final checks ($snap_status|$snap_action|$snap_target -> $ident)"
+    return 1
+  fi
+  if set_state "IDLE" "$act" 0 "$snap_target" "" 0 0 ""; then
     persist_warned_at=0
     return 0
   fi
@@ -1249,7 +1270,16 @@ drain_control() {
 # ran has not been read yet — read the channel and the state once more, and let
 # a cancel, a pause or a re-armed timer win over a firing that is already in
 # flight. Returns 1 when the action must not happen.
-final_gate() { # local_action
+#
+# The decision is bound to a *snapshot* of the timer, not to the action alone:
+# draining the channel can replace the timer — a new set, or a journaled request
+# that lands overdue and is rewritten into a fresh COUNTDOWN window — and the
+# action captured before the drain would then belong to a timer the user has
+# already replaced, fired against a deadline they never agreed to. Any
+# difference from the snapshot (status, action or deadline) restarts the
+# evaluation on the next tick, with the new action and the new deadline.
+final_gate() { # local_action state_action state_target state_status
+  local act="$1" snap_action="$2" snap_target="$3" snap_status="$4"
   drain_control
   read_state
   # The plugin's files are the last thing to check: a removal that lands while
@@ -1257,30 +1287,38 @@ final_gate() { # local_action
   # same holds for a plugin disabled in the shell: its widget and overlay are
   # gone, so a fire would be invisible.
   if plugin_removed; then
-    log "plugin removed during the final checks — not firing $1"
+    log "plugin removed during the final checks — not firing $act"
     return 1
   fi
   if plugin_disabled; then
-    log "plugin disabled during the final checks — not firing $1"
+    log "plugin disabled during the final checks — not firing $act"
     return 1
   fi
   if [[ -n "$pending_kind" ]]; then
     if (( EPOCHSECONDS - pending_warned_at >= 60 )); then
-      log "a user request is still pending — not firing $1"
+      log "a user request is still pending — not firing $act"
       pending_warned_at=$EPOCHSECONDS
     fi
     return 1
   fi
   if [[ "$status" == "IDLE" ]]; then
-    log "cancel arrived during the final checks — not firing $1"
+    log "cancel arrived during the final checks — not firing $act"
     return 1
   fi
   if [[ "$status" == "PAUSED" ]]; then
-    log "pause arrived during the final checks — not firing $1"
+    log "pause arrived during the final checks — not firing $act"
     return 1
   fi
-  if [[ "$status" == "ACTIVE" ]] && (( target_time > EPOCHSECONDS )); then
-    log "timer changed during the final checks — re-evaluating"
+  if [[ "$status" != "$snap_status" || "$action" != "$snap_action" \
+        || "$target_time" != "$snap_target" ]]; then
+    log "timer changed during the final checks ($snap_status/$snap_action/$snap_target -> $status/$action/$target_time) — re-evaluating"
+    return 1
+  fi
+  # The clock can step back (NTP after a suspend, a hand-set RTC), and a status
+  # comparison alone never proves the deadline: an armed timer must not be
+  # consumed before it is due.
+  if (( target_time > EPOCHSECONDS )); then
+    log "timer is still $((target_time - EPOCHSECONDS))s ahead — re-evaluating"
     return 1
   fi
   return 0
@@ -1472,6 +1510,11 @@ while true; do
           continue
         fi
         # conditions (TZ 9.4) — checked once, right before acting
+        # The timer this tick decided to act on: the guards below take real
+        # time, and the final gate re-reads the disk. Bind the decision to this
+        # identity so a replacement that lands during the guards cannot be
+        # dispatched with the action and deadline captured here.
+        gate_status="$status"; gate_action="$action"; gate_target="$target_time"
         local_action=$(battery_guard_should_swap "$action")
         if [[ "$local_action" != "$action" ]]; then
           reason="battery"
@@ -1503,14 +1546,15 @@ while true; do
         # cancel written during them was previously read only on the next tick,
         # so it arrived after do_action had already fired. final_gate() reads
         # the channel and the state once more at the last moment.
-        final_gate "$local_action" || continue
+        final_gate "$local_action" "$gate_action" "$gate_target" "$gate_status" || continue
         # Consume the one-shot before dispatching: a shutdown or reboot can
         # stop this process inside do_action, and an expired ACTIVE left on
         # disk would fire the same timer again on the next boot — a reboot
         # loop, for reboot. At-most-once is the right trade for a power action.
         # The helper returns non-zero if the state could not be persisted, and
-        # then the action must not run.
-        consume_one_shot "$local_action" "$target_time" || continue
+        # then the action must not run. It also refuses when the timer on disk
+        # is no longer the one the gate approved.
+        consume_one_shot "$local_action" "$gate_action" "$gate_target" "$gate_status" || continue
         append_history "executed" "$local_action"
         log "firing $local_action"
         do_action "$local_action"
@@ -1547,6 +1591,11 @@ while true; do
           summon_overlay
           continue
         fi
+        # The timer this tick decided to act on, taken before the process and
+        # battery guards: those take real time, and the gate below re-reads the
+        # disk. A replacement that lands meanwhile must not be dispatched with
+        # the action and deadline captured here.
+        gate_status="$status"; gate_action="$action"; gate_target="$target_time"
         if held=$(processes_holding); then
           reason="waiting for: $held"
           if (( ${proc_since:-0} == 0 )); then proc_since=$now; fi
@@ -1562,13 +1611,13 @@ while true; do
         # Same last-moment gate as the ACTIVE branch: a cancel, a pause or a
         # re-armed timer written while the process guard ran must not be outrun
         # by the power action.
-        final_gate "$local_action" || continue
+        final_gate "$local_action" "$gate_action" "$gate_target" "$gate_status" || continue
         # Same at-most-once rule as the ACTIVE branch: the state says IDLE
         # before the action runs, so a shutdown in the middle of do_action
         # cannot leave an expired timer for the next boot to fire again. No
         # persisted state, no power action.
         from_status="$status"
-        consume_one_shot "$local_action" "$target_time" || continue
+        consume_one_shot "$local_action" "$gate_action" "$gate_target" "$gate_status" || continue
         append_history "executed" "$local_action"
         log "firing $local_action (from $from_status)"
         do_action "$local_action"
