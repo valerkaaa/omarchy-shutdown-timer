@@ -1,5 +1,51 @@
 # Changelog
 
+## 3.0.21 — the state directory cannot be moved out from under the fire
+
+*Held back: not pushed while the marketplace issue #18043 waits for the
+maintainer. It ships as one package with whatever he finds, or on its own once
+the freeze is lifted.*
+
+- **Moving the state *directory* between the last check and the write still
+  split the lock.** The daemon held the inode of the old directory but wrote
+  `state.json` by pathname, so the write landed in the replacement directory —
+  one another process may be holding a lock on — and the action fired on a
+  decision taken against a directory that was no longer there. The consumed
+  state is now written through the locked fd (`/proc/self/fd/7`), and the move
+  is detected immediately after the write; the action is refused and the log
+  says `the state directory was moved under the lock`.
+- `control.sh write_idle_state()` writes through its own fd 8 and checks the
+  owner as well as the device and inode, so both writers apply the same
+  criterion instead of two similar ones.
+- `tests/test_lock_dir_move.sh`: a `flock` shim marks the moment the fire path
+  takes the lock, and an `rm` shim — `write_state()`'s first external command,
+  inside the same critical section — does `mv state state.old; mkdir state`
+  right before the temp file is written. Red on 3.0.20 (the daemon fires),
+  green here (no action, the move named, and the consumed state in the
+  directory that was actually locked).
+- **`uninstall` printed "timer disarmed" without confirming it** (reviewer,
+  Medium). The success line was unconditional, both `write_idle_state` results
+  were ignored — and under `set -e` a failed one aborted the script silently —
+  and the post-stop check fell through when it did not match. A busy or
+  unwritable state lock therefore left an `ACTIVE` timer on disk behind a
+  success message, and the daemon restores an `ACTIVE` timer on the next start:
+  the machine powers off after a "successful" removal. The return code of both
+  attempts is kept, the status is re-read from the disk after `daemon_stop`,
+  and the success line is printed only when both agree on `IDLE`; otherwise
+  `ERROR: could not disarm the timer (…) — the timer may still be armed …` goes
+  to stderr and the command exits 1. The whole operation is serialized by its
+  own lock, so a second concurrent `uninstall` refuses instead of claiming
+  success.
+  `tests/test_uninstall_honest.sh` runs four scenarios — busy state lock,
+  read-only state directory, a second uninstall holding the lock, and a clean
+  run — and insists on rc, stdout, stderr and the bytes of `state.json` in each.
+  Red on 3.0.20.
+- `tests/test_exact_fields.sh` no longer sleeps between keystrokes: it types
+  against the box text, resends a lost key and clears a box that shows
+  something else, because a loaded machine once turned `1440` into `10`. The
+  acceptance was three consecutive full suite runs with another test kept
+  running in the background.
+
 ## 3.0.20 — the lock is the state directory, and flock is probed, not just found
 
 - **`command -v flock` proved the name, not the binary.** 3.0.19 refused to start

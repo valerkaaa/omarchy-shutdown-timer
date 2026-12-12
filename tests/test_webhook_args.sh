@@ -42,6 +42,20 @@ SH
   chmod +x "$T_ROOT/record-fire"
 }
 
+# `t_send` only waits 0.4 s. On a loaded machine the daemon can still be
+# processing the command, and "wait for IDLE" then matches the *previous* IDLE
+# at once — the test reports "no firing was recorded" for a timer that was
+# never armed. Wait for the armed state before waiting for the fire.
+wait_armed() {
+  local st
+  for _ in $(seq 1 100); do
+    st=$(t_state status)
+    [[ "$st" == "ACTIVE" || "$st" == "COUNTDOWN" ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 # --- phase 1: what curl is handed ------------------------------------------
 fresh_phase
 export PATH="$SHIM_DIR:$PATH"
@@ -51,6 +65,7 @@ t_setup
 printf '%s\n' "$T_ROOT/record-fire" > "$T_STATE/action-override"
 
 t_send "set-secs:6:poweroff"
+wait_armed || t_fail "the timer never armed (status $(t_state status))"
 t_wait_for status IDLE 30 || t_fail "the timer never completed a firing"
 grep -q "executed" "$T_STATE/history.tsv" || t_fail "no firing was recorded"
 
@@ -112,6 +127,7 @@ rm -f /tmp/shutdown-timer-pwned
 t_setup
 printf '%s\n' "$T_ROOT/record-fire" > "$T_STATE/action-override"
 t_send "set-secs:6:poweroff"
+wait_armed || t_fail "the third timer never armed (status $(t_state status))"
 t_wait_for status IDLE 30 || t_fail "the third timer never fired"
 sleep 0.5
 [[ -z "$(ls "$CAP"/*.argv 2>/dev/null)" ]] || t_fail "curl ran with a URL carrying a newline"

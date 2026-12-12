@@ -402,8 +402,15 @@ read_state() {
 # erase a decision that is being taken and dispatch an action against a timer
 # nobody consumed.
 state_line=""
+# When non-empty, write_state() resolves state.json through this directory (an
+# open fd such as /proc/self/fd/7) instead of the pathname. consume_one_shot()
+# sets it while it holds the lock: a directory moved out from under the daemon
+# then cannot redirect the write into the replacement directory.
+state_io_dir=""
 write_state() {
-  local line r
+  local line r dir="${state_io_dir:-$STATE_DIR}" file tmp
+  file="$dir/state.json"
+  tmp="$dir/state.json.tmp"
   # The figure the UI reads is never negative, even while a watched process
   # holds the timer past its deadline.
   (( time_left < 0 )) && time_left=0
@@ -423,12 +430,12 @@ write_state() {
   # matching state_line and reporting a success that never reached the disk.
   # A planted symlink at the fixed temp path must not redirect the write into
   # another file; `set -C` refuses to write through an existing path.
-  [[ -d "$STATE_FILE.tmp" ]] && return 1
-  rm -f "$STATE_FILE.tmp" 2>/dev/null
-  if ! ( set -C; printf '%s\n' "$line" > "$STATE_FILE.tmp" ); then
+  [[ -d "$tmp" ]] && return 1
+  rm -f "$tmp" 2>/dev/null
+  if ! ( set -C; printf '%s\n' "$line" > "$tmp" ); then
     return 1
   fi
-  if ! mv -fT "$STATE_FILE.tmp" "$STATE_FILE"; then
+  if ! mv -fT "$tmp" "$file"; then
     return 1
   fi
   state_line="$line"
@@ -565,8 +572,22 @@ consume_one_shot() { # action state_action state_target state_status
     return 1
   fi
 
+  # The write goes through the fd, not the pathname: if the state directory is
+  # moved after this check, the consumed state still lands in the directory we
+  # hold locked, instead of one another process may be writing under its own
+  # lock. The check below catches the move itself and refuses the action.
+  state_io_dir="/proc/self/fd/7"
   if set_state "IDLE" "$act" 0 "$snap_target" "" 0 0 ""; then
     rc=0
+  fi
+  state_io_dir=""
+  if (( rc == 0 )) && ! state_lock_id_ok; then
+    state_unlock
+    if (( EPOCHSECONDS - lock_warned_at >= 60 )); then
+      log "NOT firing $act: the state directory was moved under the lock — the decision was taken against a directory that is no longer at $STATE_DIR"
+      lock_warned_at=$EPOCHSECONDS
+    fi
+    return 1
   fi
   state_unlock
 

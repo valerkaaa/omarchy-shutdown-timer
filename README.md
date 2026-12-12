@@ -170,7 +170,11 @@ omarchy plugin remove honor.shutdown-timer   # uninstall (files + bar entry)
 ```
 
 `uninstall` lives inside the plugin directory, so it has to run before the
-files are deleted. `omarchy plugin remove` deletes them without calling into
+files are deleted. It exits non-zero when the timer could not be disarmed (a
+busy state lock, an unwritable state directory) and then prints the reason on
+stderr instead of the success line — cancel the timer by hand with `control.sh
+cancel` before deleting anything in that case. `omarchy plugin remove` deletes
+them without calling into
 the plugin — there is no removal hook — so the guarantee lives in the daemon:
 it checks its own directory on every pass and, once the plugin is gone,
 cancels the timer and exits instead of powering the machine off. An armed

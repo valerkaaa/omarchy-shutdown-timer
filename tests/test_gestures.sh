@@ -62,20 +62,44 @@ trap cleanup EXIT
 
 "${CTL[@]}" override echo >/dev/null 2>&1
 
+# The widget's IPC answers "Target not found." while the shell is still loading
+# the popup, which a loaded machine can stretch past a fixed wait. Ask again
+# instead of reading the error string as a broken dial.
+dial_geometry() { # -> "w h"
+  local i w h out
+  for i in $(seq 1 25); do
+    out=$("${IPC[@]}" debugDial "0,0" 2>/dev/null | json "['w'],d['h']")
+    read -r w h <<< "${out//,/ }" 2>/dev/null || true
+    [[ "${w:-}" =~ ^[0-9]+$ && "${h:-}" =~ ^[0-9]+$ ]] && (( w > 0 )) && { echo "$w $h"; return 0; }
+    sleep 0.2
+  done
+  return 1
+}
+
+dial_minutes() { # x,y
+  local i got
+  for i in $(seq 1 25); do
+    got=$("${IPC[@]}" debugDial "$1" 2>/dev/null | json "['minutes']")
+    [[ "$got" =~ ^[0-9]+$ ]] && { echo "$got"; return 0; }
+    sleep 0.2
+  done
+  return 1
+}
+
 # ---- the dial's angle map: top 0, right 180, bottom 360, left 540 of 720
 # Точки считаются от центра диска: попап бывает разной ширины, и зашитые
 # координаты попадали бы в край или за него (диск тогда клампит угол).
-read -r DW DH <<< "$("${IPC[@]}" debugDial "0,0" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['w'],d['h'])" 2>/dev/null)"
+read -r DW DH <<< "$(dial_geometry)"
 CX=$((DW / 2)); CY=$((DH / 2)); R=$((DW * 45 / 100))
 [[ "$DW" -gt 0 ]] && ok "dial: geometry ${DW}x${DH}" || bad "dial: geometry not reported"
 
 # Верх — точка замыкания шкалы: 0 и 120 сходятся в одном угле, и какая из
 # двух величин выйдет, решает округление на пикселе. Оба ответа верны.
-got=$("${IPC[@]}" debugDial "$CX,$((CY - R))" | json "['minutes']")
+got=$(dial_minutes "$CX,$((CY - R))")
 [[ "$got" == "0" || "$got" == "120" ]] && ok "dial: 12 o'clock is the wrap (0/120)" || bad "dial top gave '$got'"
-got=$("${IPC[@]}" debugDial "$((CX + R)),$CY" | json "['minutes']")
+got=$(dial_minutes "$((CX + R)),$CY")
 [[ "$got" == "30" ]] && ok "dial: 3 o'clock is 30 min of 120" || bad "dial right gave '$got'"
-got=$("${IPC[@]}" debugDial "$CX,$((CY + R))" | json "['minutes']")
+got=$(dial_minutes "$CX,$((CY + R))")
 [[ "$got" == "60" ]] && ok "dial: 6 o'clock is 60 min of 120" || bad "dial bottom gave '$got'"
 
 # ---- the drag is relative: a quarter turn is +15 min, Shift a quarter of 12

@@ -8,11 +8,16 @@ Two rounds of findings, all reproduced and closed:
 3. `flock` was an **undeclared hard dependency**, and its absence looked like a
    healthy start (redteam, on `e7f6a82`);
 4. `flock` locks **inodes, not pathnames**, so a replaced `state.lock` could let
-   two processes hold "the" lock (redteam, on `e7f6a82`).
+   two processes hold "the" lock (redteam, on `e7f6a82`);
+5. the state **directory could be moved** between the last check and the write,
+   so the consumed state landed in the replacement (redteam, on `eb150ef`);
+6. **`uninstall` printed "timer disarmed" without confirming it** (maintainer,
+   comment 7656256167, on `eb150ef`).
 
 Findings 1 and 2 are shipped in **3.0.18** (`1ff3dd3` + `e7f6a82`); finding 3 in
 **3.0.19** (`8d11dca`); finding 4 in **3.0.20** — 3.0.19 attacked it with a file
-lock, which only narrowed the window.
+lock, which only narrowed the window; findings 5 and 6 in **3.0.21**, held
+locally while #18043 waits for the maintainer.
 
 ## 1. Check-then-write around the timer identity
 
@@ -91,7 +96,56 @@ check and before the `mv` of the state write. That needs a trusted state
 directory — `umask 077` plus the owner check — and it moves `state.json` for
 everybody, so it is a different failure than a silent split lock.
 
-## 5. Deliberately not changed
+## 5. The state directory moved under the lock (3.0.21)
+
+**Broken (3.0.20).** With the lock on the directory inode, the remaining way to
+split it is to move the whole directory: `mv state state.old; mkdir state`
+between the last `state_lock_id_ok()` and the write. `write_state()` resolved
+`state.json` by pathname, so the consumed state landed in the replacement
+directory — which another process may be locking — and the action fired on a
+decision taken against a directory that was no longer at the path.
+
+**Fix.** The consumed state is written through the locked fd
+(`state_io_dir="/proc/self/fd/7"`, `daemon.sh:568–583`): the write follows the
+inode that was locked, not the pathname. Immediately after it,
+`state_lock_id_ok()` runs again and a move refuses the action with
+`the state directory was moved under the lock`. `control.sh write_idle_state()`
+does the same through its own fd 8 and now checks the owner as well, so both
+writers apply one criterion.
+
+**Not claimed:** the rename still *happens* — the daemon refuses and logs; it
+does not undo it. What is proven is that no power action follows a decision
+taken against a directory that moved, and that the write cannot be redirected
+into the replacement.
+
+## 6. `uninstall` claimed a disarm it had not done (3.0.21)
+
+**Broken (3.0.20).** `cmd_uninstall()` printed
+`timer disarmed — nothing will fire after the plugin is removed`
+unconditionally: both `write_idle_state` results were discarded (and under
+`set -e` a failed one aborted the script with no message at all), and the
+post-`daemon_stop` check fell through when the status was not `IDLE`. A busy
+state lock or an unwritable state directory left `ACTIVE` on disk behind a
+success line, and the daemon restores an `ACTIVE` timer on the next start
+(`restored ACTIVE`) — the machine powers off after a "successful" removal.
+
+**Fix.** `cmd_uninstall()` keeps the result of each attempt, re-reads the status
+from the disk after `daemon_stop`, and prints the success line only when both
+agree on `IDLE`; otherwise the documented `ERROR: could not disarm the timer
+(state lock busy / state directory not writable) — the timer may still be armed
+and will be restored if the plugin is reinstalled` goes to stderr and the
+command exits 1. Nothing bypasses the lock and no state is deleted "just in
+case": the refusal stays fail-closed and honest. The operation is serialized by
+its own lock (`uninstall.lock`, `flock -n`), so a second concurrent call refuses
+with `another uninstall is already running` instead of competing.
+
+`tests/test_uninstall_honest.sh` covers the four cases — busy state lock,
+read-only state directory, a second uninstall holding the lock, and a clean run
+— and checks rc, stdout, stderr and the bytes of `state.json` in each. Red on
+3.0.20 (`rc=1` with empty stderr, a raw `mktemp` error, and a second call that
+printed the success line and rewrote the state).
+
+## 7. Deliberately not changed
 
 - **`generation` in `state.json`.** Two re-arms with the same status, action and
   deadline are indistinguishable, but firing either performs the same action at
@@ -116,6 +170,8 @@ in the right second.
 | `tests/test_flock_missing.sh` | daemon started with a PATH holding only `mkdir date stat mv rm cat` | `e7f6a82` (exit 0) | `3.0.19` |
 | `tests/test_lock_mutual_exclusion.sh` | the test holds the directory lock for 9 s while the deadline passes | `8d11dca` (fires while held) | `3.0.20` |
 | `tests/test_lock_late_swap.sh` | `flock` shim replaces the old lock file on every attempt | `8d11dca` (refuses forever) | `3.0.20` |
+| `tests/test_lock_dir_move.sh` | `flock` shim marks the lock; `rm` shim moves the state directory right before the temp write | `eb150ef` (the daemon fires) | `3.0.21` |
+| `tests/test_uninstall_honest.sh` | the state lock is held by another process / the state dir is read-only / a second uninstall holds the lock | `eb150ef` (silent rc=1, raw `mktemp` error, a second success line) | `3.0.21` |
 
 Actual failures on the pre-fix builds:
 
@@ -131,6 +187,9 @@ FAIL: the action fired while another process held the state lock (poweroff )
                                                         [8d11dca, test_lock_mutual_exclusion]
 FAIL: the timer did not fire although the lock object is the directory, not the
       swapped file (fired: 'nothing')                   [8d11dca, test_lock_late_swap]
+FAIL: the daemon fired after the directory was moved:
+      2026-12-12 20:28:51 firing poweroff (from COUNTDOWN)
+                                                        [eb150ef, test_lock_dir_move]
 ```
 
 ## Verification
@@ -143,14 +202,18 @@ FAIL: the timer did not fire although the lock object is the directory, not the
 | `tests/test_flock_missing.sh` | all passed (3 checks) |
 | `tests/test_lock_mutual_exclusion.sh` | all passed (5 checks) |
 | `tests/test_lock_late_swap.sh` | all passed (4 checks) |
+| `tests/test_lock_dir_move.sh` | all passed (5 checks) |
+| `tests/test_uninstall_honest.sh` | 15/15 (busy lock, read-only dir, second uninstall, clean run) |
+| `tests/test_exact_fields.sh` | 10/10, and three consecutive full suite runs under background load |
 | `tests/test_persist_failure.sh` | 9/9 — a read-only state dir still fails closed and reports the write |
-| `bash tests/run_all.sh` | `SUITE: ALL GREEN (40 files ran, 0 skipped)` |
+| `bash tests/run_all.sh` | `SUITE: ALL GREEN (42 files ran, 0 skipped)` |
 | `bash -n daemon.sh control.sh write-settings.sh` | clean |
 | `shellcheck daemon.sh control.sh write-settings.sh` | clean |
 | `omarchy plugin validate .` | clean |
 
 **Files:** `daemon.sh`, `control.sh`, `README.md`, `README.ru.md`,
-`manifest.json` (3.0.20), `CHANGELOG.md`, `tests/test_consume_atomic.sh`,
+`manifest.json` (3.0.21), `CHANGELOG.md`, `tests/test_consume_atomic.sh`,
 `tests/test_do_action_guard.sh`, `tests/test_lock_fail_closed.sh`,
 `tests/test_flock_missing.sh`, `tests/test_lock_mutual_exclusion.sh`,
-`tests/test_lock_late_swap.sh`, `docs/review-e7f6a82.md` (this file).
+`tests/test_lock_late_swap.sh`, `tests/test_lock_dir_move.sh`,
+`tests/test_uninstall_honest.sh`, `docs/review-e7f6a82.md` (this file).

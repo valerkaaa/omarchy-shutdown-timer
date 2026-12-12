@@ -63,6 +63,52 @@ clear_boxes() {
   sleep 0.2
 }
 
+
+# Typing with fixed sleeps loses keys under load: the suite once turned `1440`
+# into `10` because another test was running next to it. Every keystroke is
+# confirmed against the box text instead, and a lost one is sent again — the
+# loop always decides from what the box actually shows.
+box_value() { # box -> current text of that box
+  local t
+  t=$(texts)
+  if [[ $t =~ \"$1\":\"([^\"]*)\" ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
+
+box_settle() { # box value [attempts of 50 ms]
+  local i
+  for ((i = 0; i < ${3:-40}; i++)); do
+    [[ "$(box_value "$1")" == "$2" ]] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+clear_box() { # box
+  local i
+  for ((i = 0; i < 8; i++)); do
+    [[ -z "$(box_value "$1")" ]] && return 0
+    wtype -k BackSpace
+    sleep 0.1
+  done
+}
+
+type_into() { # box digits [attempts]
+  local box="$1" digits="$2" cur i
+  for ((i = 0; i < ${3:-40}; i++)); do
+    cur=$(box_value "$box")
+    [[ "$cur" == "$digits" ]] && return 0
+    if [[ "$digits" == "$cur"* && ${#cur} -lt ${#digits} ]]; then
+      wtype "${digits:${#cur}:1}"
+    else
+      # The box shows something that is not a prefix of what we want (a stale
+      # digit, or a keystroke that landed twice): start that box over.
+      clear_box "$box"
+    fi
+    sleep 0.15
+  done
+  return 1
+}
+
 expect_state() { # want_left label
   local want="$1" label="$2" got
   got="$(left)"
@@ -85,26 +131,38 @@ case "$(texts)" in
 esac
 
 # --- digits ---------------------------------------------------------------
-wtype 7; sleep 0.3
+type_into mm 7
 case "$(texts)" in *'"mm":"7"'*) ok "a typed digit lands in the box" ;; *) bad "typed digit lost: $(texts)" ;; esac
 wtype -k Return; sleep 1.2
 expect_state 420 "7 minutes starts 420 s"
 
 # --- range clamp: 1440 (24 h) is reachable, and a fourth digit past it is refused
 reset_panel; open_focus
-wtype 1; sleep 0.1; wtype 4; sleep 0.1; wtype 4; sleep 0.1; wtype 0; sleep 0.3
+type_into mm 1440
 case "$(texts)" in *'"mm":"1440"'*) ok "1440 minutes can be typed (the ceiling is reachable)" ;; *) bad "1440 was not accepted: $(texts)" ;; esac
 wtype -k Return; sleep 1.2
 expect_state 86400 "1440 minutes starts 86400 s"
 
 reset_panel; open_focus
-wtype 1; sleep 0.1; wtype 5; sleep 0.1; wtype 0; sleep 0.1; wtype 0; sleep 0.3
+# The box clamps, so it never reaches 1500 and type_into gives up — that is the
+# expected outcome here, not an error.
+type_into mm 1500 12 || true
 case "$(texts)" in *'"mm":"1500"'*) bad "1500 is above the ceiling and was accepted" ;; *) ok "a value above 1440 is refused" ;; esac
 wtype -k Return; sleep 1.2
 
 # --- Tab reaches the seconds box ------------------------------------------
 reset_panel; open_focus
-wtype 1; sleep 0.2; wtype -k Tab; sleep 0.4; wtype 3; sleep 0.1; wtype 0; sleep 0.3
+type_into mm 1
+wtype -k Tab
+# Tab is a keystroke like any other: wait for the focus flag, and press it once
+# more if the first one was lost, instead of sleeping and hoping.
+for _ in 1 2 3; do
+  case "$(texts)" in *'"ssFocus":true'*) break ;; esac
+  sleep 0.3
+  case "$(texts)" in *'"ssFocus":true'*) break ;; esac
+  wtype -k Tab
+done
+type_into ss 30
 case "$(texts)" in
   *'"mm":"1","ss":"30"'*) ok "Tab moves into the seconds box" ;;
   *) bad "Tab did not reach the seconds box: $(texts)" ;;
@@ -114,7 +172,9 @@ expect_state 90 "1:30 starts 90 s"
 
 # --- Backspace ------------------------------------------------------------
 reset_panel; open_focus
-wtype 4; sleep 0.1; wtype 5; sleep 0.1; wtype 9; sleep 0.2; wtype -k BackSpace; sleep 0.3
+type_into mm 459
+wtype -k BackSpace
+box_settle mm 45 40 || true
 case "$(texts)" in *'"mm":"45"'*) ok "Backspace removes the last digit" ;; *) bad "Backspace failed: $(texts)" ;; esac
 wtype -k Return; sleep 1.2
 expect_state 2700 "45 minutes starts 2700 s"

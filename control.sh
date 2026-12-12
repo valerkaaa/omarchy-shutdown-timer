@@ -602,23 +602,46 @@ write_idle_state() {
   # (or a fire may already be committing) between the liveness check above and
   # this write, and the two writers must not interleave.
   exec 8<"$STATE_DIR" || return 1
-  if ! flock -x -w 2 8; then exec 8>&-; return 1; fi
+  # Non-blocking on purpose: this runs right before the caller deletes files, and
+  # a wait that ends in success is worse than a precise refusal — the caller must
+  # know now whether the timer is disarmed. A busy lock is reported as such.
+  if ! flock -n 8; then exec 8>&-; return 1; fi
   # The directory we locked must still be the directory at the path, and it must
   # still be ours, or another process can be inside its own critical section
-  # while we write.
-  if [[ "$(stat -Lc '%u:%d:%i' /proc/self/fd/8 2>/dev/null)" != "$(stat -Lc '%u:%d:%i' "$STATE_DIR" 2>/dev/null)" ]]; then
+  # while we write. Same criterion as daemon.sh state_lock_id_ok().
+  local held now
+  held=$(stat -Lc '%u:%d:%i' /proc/self/fd/8 2>/dev/null || true)
+  now=$(stat -Lc '%u:%d:%i' "$STATE_DIR" 2>/dev/null || true)
+  if [[ -z "$held" || "$held" != "$now" || "$held" != "$EUID:"* ]]; then
     exec 8>&-; return 1
   fi
-  tmp=$(mktemp "$STATE_FILE.XXXXXX") || { exec 8>&-; return 1; }
+  # Write through the fd, not the pathname: the directory we locked is the one we
+  # write into, even if the path was moved to something else in the meantime.
+  tmp=$(mktemp "/proc/self/fd/8/state.json.XXXXXX") || { exec 8>&-; return 1; }
   if ! printf '{"status":"IDLE","action":"","timeLeft":0,"targetTime":0,"mode":"","startTime":0,"snoozeCount":0,"reason":"","scheduleCount":%s,"dnd":false,"pid":0}\n' "${sc:-0}" > "$tmp"; then
     rm -f "$tmp"; exec 8>&-; return 1
   fi
-  if ! mv -f "$tmp" "$STATE_FILE"; then exec 8>&-; return 1; fi
+  if ! mv -fT "$tmp" "/proc/self/fd/8/state.json"; then rm -f "$tmp"; exec 8>&-; return 1; fi
   exec 8>&-
 }
 
 cmd_uninstall() {
-  local pid
+  local pid wrc=0 st
+  # One uninstall at a time. Two calls would each stop the daemon and each
+  # print a success line, and the second could claim "disarmed" while the first
+  # is still inside its critical section. A file lock here serializes the whole
+  # operation; a busy one is a refusal, not a wait, because the caller is about
+  # to delete files and must know whether the timer is really gone.
+  if ! exec 9>>"$STATE_DIR/uninstall.lock"; then
+    printf 'ERROR: could not disarm the timer (state lock busy / state directory not writable) — the timer may still be armed and will be restored if the plugin is reinstalled\n' >&2
+    return 1
+  fi
+  if ! flock -n 9; then
+    exec 9>&-
+    printf 'ERROR: another uninstall is already running — not touching the timer\n' >&2
+    return 1
+  fi
+
   if pid=$(daemon_pid); then
     # A command that cannot be published (read-only state dir) must not abort
     # the removal before daemon_stop: stopping the process is the part that
@@ -631,16 +654,35 @@ cmd_uninstall() {
     done
     # `daemon_stop` returns non-zero if the process survived; the caller must
     # not delete the plugin in that case.
-    daemon_stop || return 1
+    if ! daemon_stop; then exec 9>&-; return 1; fi
   else
-    write_idle_state
-    daemon_stop
+    write_idle_state || wrc=1
+    daemon_stop || true
   fi
   # A daemon that wrote its in-memory ACTIVE one last time before dying must
-  # not leave an armed state behind the disarm.
-  if [[ "$(state_field status IDLE)" != "IDLE" ]]; then
-    write_idle_state
+  # not leave an armed state behind the disarm. And a daemon can start between
+  # the liveness check above and the write: it then holds ACTIVE in memory and
+  # writes it back over our IDLE on its next tick. Stop it again and re-read,
+  # a few times; success needs both "no daemon" and "IDLE on disk".
+  local round
+  for ((round = 0; round < 3; round++)); do
+    [[ "$(state_field status "")" == "IDLE" ]] && ! is_running && break
+    if is_running; then daemon_stop >/dev/null 2>&1 || true; fi
+    [[ "$(state_field status "")" != "IDLE" ]] && { write_idle_state || wrc=1; }
+  done
+
+  # The sentence below is a promise about state.json, not about what we tried:
+  # it is printed only when the last read of the disk says IDLE. A busy or
+  # unwritable state lock leaves the timer armed, and a daemon restores an
+  # ACTIVE timer on the next start — that is exactly the failure a caller must
+  # not be told did not happen.
+  st=$(state_field status "")
+  if (( wrc != 0 )) || [[ "$st" != "IDLE" ]] || is_running; then
+    exec 9>&-
+    printf 'ERROR: could not disarm the timer (state lock busy / state directory not writable) — the timer may still be armed and will be restored if the plugin is reinstalled\n' >&2
+    return 1
   fi
+  exec 9>&-
   echo "timer disarmed — nothing will fire after the plugin is removed"
 }
 
