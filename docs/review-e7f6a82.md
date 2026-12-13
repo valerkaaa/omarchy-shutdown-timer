@@ -14,7 +14,9 @@ Two rounds of findings, all reproduced and closed:
 6. **`uninstall` printed "timer disarmed" without confirming it** (maintainer,
    comment 7656256167, on `eb150ef`);
 7. **the overlay closed on a snooze the daemon could refuse** (maintainer,
-   19:21, on `333c1cf`).
+   19:21, on `333c1cf`);
+8. **the overlay's `control.sh` path was relative**, so the confirmed snooze
+   path exited 127 in a live shell (verifier, on `29d2c24`).
 
 Findings 1 and 2 are shipped in **3.0.18** (`1ff3dd3` + `e7f6a82`); finding 3 in
 **3.0.19** (`8d11dca`); finding 4 in **3.0.20** — 3.0.19 attacked it with a file
@@ -175,7 +177,25 @@ case, and the overlay's code path. Red on `333c1cf` (3 checks: the reason is a
 guess, the uncommitted case reports the limit, the overlay still uses `send`),
 green here.
 
-## 8. Deliberately not changed
+## 8. The overlay's control path was relative (3.0.22)
+
+**Broken (3.0.21 and earlier).** `Overlay.qml` computed
+`String(Qt.resolvedUrl("control.sh")).replace(/^file:\/\/+/, "")`: the `+` in
+the regex strips *all* leading slashes, so `file:///home/…` became `home/…`. The
+live shell runs from `/home/honor`, and `bash home/honor/…/control.sh snooze 5`
+exits 127. It never showed before 3.0.22 because the overlay only used the
+queue-only `send` path, whose fallback writes the command into `control.d` and
+the daemon acts on it anyway — a wrong path was invisible.
+
+**Fix.** The regex is `/^file:\/\//`, the same form `Service.qml` uses.
+`tests/test_overlay_control_path.sh` extracts the expression from the file,
+applies it to the plugin's own `file://` URL and requires an absolute path,
+runs the overlay's argv from `/home/honor` (no 127, no "no such file"), and
+requires the snooze to be answered by the daemon — the deadline must move, so a
+silent queue write cannot satisfy it. Red on `29d2c24` (relative path, 127,
+deadline unchanged), green after the fix.
+
+## 9. Deliberately not changed
 
 - **`generation` in `state.json`.** Two re-arms with the same status, action and
   deadline are indistinguishable, but firing either performs the same action at

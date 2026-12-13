@@ -45,7 +45,7 @@ Item {
 
   // ---------- paths ----------
   readonly property string controlPath: {
-    var pluginDir = String(Qt.resolvedUrl("control.sh")).replace(/^file:\/\/+/, "").replace(/\/control\.sh$/, "")
+    var pluginDir = String(Qt.resolvedUrl("control.sh")).replace(/^file:\/\//, "").replace(/\/control\.sh$/, "")
     return pluginDir + "/control.sh"
   }
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy/plugins/shutdown-timer"

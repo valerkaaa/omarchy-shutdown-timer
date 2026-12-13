@@ -2,6 +2,17 @@
 
 ## 3.0.22 — the overlay stops closing on an unconfirmed snooze
 
+- **The overlay's `control.sh` path was relative** (found in review of 3.0.22).
+  `String(Qt.resolvedUrl("control.sh")).replace(/^file:\/\/+/, "")` stripped
+  *all* leading slashes, so `file:///home/…` became `home/…`; the live shell runs
+  from `/home/honor`, and `bash home/honor/…/control.sh snooze 5` exited 127 —
+  the button the fix was built for did nothing. The old queue-only `send` path
+  hid it, because its fallback writes the command into `control.d` and the
+  daemon still acted on it. The regex is now `/^file:\/\//`, as in
+  `Service.qml`, and `tests/test_overlay_control_path.sh` asserts that the
+  expression in the file resolves to an absolute path, that the overlay's argv
+  is runnable from `/home/honor`, and that it reaches the daemon (the deadline
+  moves) rather than dying on 127 or leaning on the queue.
 - **The overlay closed on a snooze the daemon could refuse** (reviewer). The
   window closed as soon as `control.sh send snooze:N` returned — that command
   exits 0 once the request is queued — so the Cancel button could vanish while
