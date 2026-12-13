@@ -615,14 +615,17 @@ consume_one_shot() { # action state_action state_target state_status
 pending_kind=""
 pending_status=""; pending_action=""; pending_time_left=0; pending_target=0
 pending_mode=""; pending_start=0; pending_snooze=0; pending_history=""
+# The reqid of a CLI that waits for an answer (snooze). Empty for callers that
+# do not wait, and for every other kind of request.
+pending_reqid=""
 
 write_pending() {
   local line sep=$'\x1f'
   # Unit separator, not a tab: tab is IFS whitespace, so `read` collapses a
   # run of them and an empty field (cancel has no action) would shift the rest.
-  printf -v line "%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s" \
+  printf -v line "%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s${sep}%s" \
     "$pending_kind" "$pending_status" "$pending_action" "$pending_time_left" "$pending_target" \
-    "$pending_mode" "$pending_start" "$pending_snooze" "$pending_history"
+    "$pending_mode" "$pending_start" "$pending_snooze" "$pending_history" "$pending_reqid"
   [[ -d "$PENDING_FILE.tmp" ]] && return 1
   rm -f "$PENDING_FILE.tmp" 2>/dev/null
   if ! ( set -C; printf '%s\n' "$line" > "$PENDING_FILE.tmp" ); then return 1; fi
@@ -636,8 +639,8 @@ clear_pending_file() {
 
 load_pending() {
   [[ -f "$PENDING_FILE" ]] || return 0
-  local kind pstatus paction pleft ptarget pmode pstart psnooze phist
-  IFS=$'\x1f' read -r kind pstatus paction pleft ptarget pmode pstart psnooze phist \
+  local kind pstatus paction pleft ptarget pmode pstart psnooze phist preqid
+  IFS=$'\x1f' read -r kind pstatus paction pleft ptarget pmode pstart psnooze phist preqid \
     < "$PENDING_FILE" || return 0
   case "$kind" in
     set|reset|resume|cancel|pause|snooze) ;;
@@ -652,6 +655,7 @@ load_pending() {
   pending_kind="$kind"; pending_status="$pstatus"; pending_action="$paction"
   pending_time_left="$pleft"; pending_target="$ptarget"; pending_mode="$pmode"
   pending_start="$pstart"; pending_snooze="$psnooze"; pending_history="$phist"
+  pending_reqid="${preqid:-}"
   log "restored pending $kind request from $PENDING_FILE"
   return 0
 }
@@ -679,8 +683,14 @@ apply_pending_request() { # [retry]
   fi
   # The replacement state is committed; only now may the request be dropped.
   clear_pending_file
-  local kind="$pending_kind" hist="$pending_history"
-  pending_kind=""
+  local kind="$pending_kind" hist="$pending_history" reqid="$pending_reqid"
+  pending_kind=""; pending_reqid=""
+  # A CLI that waits for an answer learns about it here, after the write, not
+  # when the command was queued: an overlay that closes on the queue and an
+  # unwritable state would leave an armed timer behind a closed window.
+  if [[ "$kind" == "snooze" && -n "$reqid" ]]; then
+    request_result "$reqid" "ok $pending_target"
+  fi
   case "$kind" in
     cancel) restore_fade; close_overlay; announced_early=false; announced_countdown=false ;;
     pause)  restore_fade; close_overlay ;;
@@ -692,10 +702,10 @@ apply_pending_request() { # [retry]
   return 0
 }
 
-request_state() { # kind status action left target mode start snooze history
+request_state() { # kind status action left target mode start snooze history [reqid]
   pending_kind="$1"; pending_status="$2"; pending_action="$3"; pending_time_left="$4"
   pending_target="$5"; pending_mode="$6"; pending_start="$7"; pending_snooze="$8"
-  pending_history="${9:-}"
+  pending_history="${9:-}"; pending_reqid="${10:-}"
   if ! write_pending; then
     # The journal could not be written. If the state itself commits, the
     # request is still durable; only when BOTH writes fail is the command
@@ -1155,23 +1165,42 @@ process_command_impl() {
       arm_timer "$orig" "${action:-poweroff}" "${mode:-relative}" 0 "reset|${action:-poweroff}"
       ;;
     snooze:*)
+      # snooze:MINS[:REQID] — the reqid is optional: a caller that waits for an
+      # answer (control.sh snooze, and through it the overlay) sends one, and
+      # every refusal answers with it. Without a reqid nothing is answered and
+      # the command behaves as before.
       load_view
-      local mins="${cmd#snooze:}"
+      local rest="${cmd#snooze:}" mins reqid=""
+      mins="${rest%%:*}"
+      [[ "$rest" == *:* ]] && reqid="${rest#*:}"
+      if [[ -n "$reqid" && ! "$reqid" =~ ^[0-9A-Za-z-]+$ ]]; then
+        log "rejected snooze: bad reqid '$reqid'"
+        reqid=""
+      fi
       if [[ ! "$mins" =~ ^[0-9]+$ ]] || (( 10#$mins < 1 || 10#$mins > 1440 )); then
         log "rejected snooze: '$mins' is not a minute count"
+        request_result "$reqid" "refused minutes"
         return 0
       fi
       mins=$((10#$mins))
-      if [[ "$status" == "ACTIVE" || "$status" == "COUNTDOWN" || "$status" == "COUNTDOWN_SCHED" ]]; then
-        if (( snooze_count >= snooze_limit )); then log "snooze refused (limit $snooze_limit)"; return 0; fi
-        local now new_target new_left
-        now=$EPOCHSECONDS
-        new_target=$((target_time + mins * 60))
-        new_left=$((new_target - now))
-        # The new deadline exists only once it is on disk; until then the
-        # request is pending and the old timer must not fire.
-        request_state "snooze" "ACTIVE" "$action" "$new_left" "$new_target" "$mode" "$start_time" "$((snooze_count + 1))" "snoozed|$action"
+      if [[ "$status" != "ACTIVE" && "$status" != "COUNTDOWN" && "$status" != "COUNTDOWN_SCHED" ]]; then
+        log "snooze refused (no timer running)"
+        request_result "$reqid" "refused no-timer"
+        return 0
       fi
+      if (( snooze_count >= snooze_limit )); then
+        log "snooze refused (limit $snooze_limit)"
+        request_result "$reqid" "refused limit"
+        return 0
+      fi
+      local now new_target new_left
+      now=$EPOCHSECONDS
+      new_target=$((target_time + mins * 60))
+      new_left=$((new_target - now))
+      # The new deadline exists only once it is on disk; until then the request
+      # is pending and the old timer must not fire. The answer is sent by
+      # apply_pending_request after the commit, never here.
+      request_state "snooze" "ACTIVE" "$action" "$new_left" "$new_target" "$mode" "$start_time" "$((snooze_count + 1))" "snoozed|$action" "$reqid"
       ;;
     pause)
       load_view

@@ -412,20 +412,52 @@ state_target() {
 
 cmd_snooze() {
   ensure_daemon || return 1
-  local mins="${1:-5}" before after
+  local mins="${1:-5}" before after reqid result="" i
   [[ "$mins" =~ ^[0-9]+$ ]] || { echo "ERROR: snooze minutes must be 1..1440" >&2; return 1; }
   mins=$((10#$mins))
   (( mins >= 1 && mins <= 1440 )) || { echo "ERROR: snooze minutes must be 1..1440" >&2; return 1; }
   before=$(state_target)
-  submit "snooze:$mins" || return 1
-  sleep 0.4
-  after=$(state_target)
-  if [[ -n "$before" && -n "$after" ]] && (( after > before )); then
-    echo "Timer snoozed by $mins min"
-  else
-    echo "Snooze refused: limit reached, or no timer is running" >&2
-    return 1
-  fi
+  # The daemon answers this request by name, and only after the new deadline is
+  # on disk. A fixed sleep and a comparison of targetTime were a guess: they
+  # reported a refusal that had not happened yet, or a success that never
+  # landed, and an overlay that closed on it took the Cancel button away while
+  # the timer kept running.
+  reqid="$$-${EPOCHSECONDS}-${RANDOM}"
+  ensure_results_dir || return 1
+  prune_results
+  submit "snooze:${mins}:${reqid}" || return 1
+  for ((i = 0; i < 40; i++)); do
+    if [[ -f "$RESULTS_DIR/$reqid" ]]; then result=$(<"$RESULTS_DIR/$reqid"); break; fi
+    sleep 0.05
+  done
+  rm -f "$RESULTS_DIR/$reqid"
+  case "$result" in
+    ok*)
+      after=$(state_target)
+      if [[ -n "$before" && -n "$after" ]] && (( after > before )); then
+        echo "Timer snoozed by $mins min"
+        return 0
+      fi
+      echo "Snooze refused: the daemon confirmed the request but the deadline did not move — the timer is still armed" >&2
+      return 1
+      ;;
+    "refused limit")
+      echo "Snooze refused: the snooze limit is reached — the timer is still armed; cancel it to stop it" >&2
+      return 1
+      ;;
+    "refused no-timer")
+      echo "Snooze refused: no timer is running" >&2
+      return 1
+      ;;
+    "refused minutes")
+      echo "Snooze refused: the daemon rejected the minute count" >&2
+      return 1
+      ;;
+    *)
+      echo "ERROR: the daemon did not answer — the timer may still be armed" >&2
+      return 1
+      ;;
+  esac
 }
 cmd_pause()     { ensure_daemon || return 1; submit pause || return 1; echo "Timer paused"; }
 cmd_resume()    { ensure_daemon || return 1; submit resume || return 1; echo "Timer resumed"; }

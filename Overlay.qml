@@ -64,6 +64,9 @@ Item {
   // Enter used to lose the second action. Keep an ordered queue.
   property var pendingCommands: []
   property bool actionFailed: false
+  // Why the last action did not happen — the CLI writes it to stderr, and it is
+  // shown next to the Cancel button so the user can still stop the timer.
+  property string failureText: ""
 
   // ---------- IPC: omarchy-shell honor.shutdown-timer:overlay [show|hide|cancel|snooze] ----------
   IpcHandler {
@@ -117,29 +120,45 @@ Item {
   // worst outcome, because the machine powers off anyway. SHUTDOWN_TIMER_UI
   // marks a daemon started here as widget-managed, so it disarms if the plugin
   // is disabled instead of firing with no overlay to cancel from.
-  function send(command) {
+  // Two ways to reach the daemon. `raw` is the old queue-and-hope path (used by
+  // cancel): the command is queued and the process exits as soon as it is on
+  // disk. `cli` runs the subcommand that waits for the daemon's answer and exits
+  // non-zero on a refusal — the snooze button must not close the window on a
+  // request the daemon has not accepted.
+  function send(command) { root.enqueue({ raw: command }) }
+  function sendCli(args) { root.enqueue({ cli: args }) }
+
+  function enqueue(item) {
     if (actionProc.running) {
       var q = root.pendingCommands.slice()
-      q.push(command)
+      q.push(item)
       root.pendingCommands = q
       return
     }
-    runCommand(command)
+    root.runItem(item)
   }
 
-  function runCommand(command) {
+  function runItem(item) {
     root.actionFailed = false
-    actionProc.command = ["bash", "-c",
-      "SHUTDOWN_TIMER_UI=1 bash '" + controlPath + "' send '" + command + "' 2>/dev/null || " +
-      "{ d='" + stateDir + "/control.d'; mkdir -p \"$d\" && t=$(mktemp '" + stateDir + "/.control.XXXXXX') && " +
-      "printf '%s\\n' '" + command + "' > \"$t\" && mv -f \"$t\" \"$d/$(date +%s%N)-$$-${RANDOM}\"; }"]
+    root.failureText = ""
+    if (item.cli) {
+      actionProc.command = ["env", "SHUTDOWN_TIMER_UI=1", "bash", controlPath].concat(item.cli)
+    } else {
+      var command = item.raw
+      actionProc.command = ["bash", "-c",
+        "SHUTDOWN_TIMER_UI=1 bash '" + controlPath + "' send '" + command + "' 2>/dev/null || " +
+        "{ d='" + stateDir + "/control.d'; mkdir -p \"$d\" && t=$(mktemp '" + stateDir + "/.control.XXXXXX') && " +
+        "printf '%s\\n' '" + command + "' > \"$t\" && mv -f \"$t\" \"$d/$(date +%s%N)-$$-${RANDOM}\"; }"]
+    }
     actionProc.running = true
   }
 
   function cancel() { send("cancel") }
   function snooze(mins) {
     if (mins === undefined) mins = root.snoozeMinutes
-    send("snooze:" + String(mins))
+    // The confirmed path: the CLI returns non-zero when the daemon refuses, and
+    // then the window stays with its Cancel button and the reason on screen.
+    sendCli(["snooze", String(mins)])
   }
 
   // ---------- read state.json ----------
@@ -232,14 +251,16 @@ Item {
         var q = root.pendingCommands.slice()
         var next = q.shift()
         root.pendingCommands = q
-        root.runCommand(next)
+        root.runItem(next)
         return
       }
-      // A cancel whose write failed must not look like it landed: keep the
-      // overlay up instead of closing over a timer that will still fire.
+      // A refused request, or a cancel whose write failed, must not look like it
+      // landed: keep the overlay up, with the reason and a live Cancel, instead
+      // of closing over a timer that will still fire.
       if (exitCode !== 0) {
         root.actionFailed = true
-        console.log("shutdown-timer overlay: action failed rc=" + exitCode)
+        root.failureText = (actionProc.stderr.text || "").trim()
+        console.log("shutdown-timer overlay: action failed rc=" + exitCode + " " + root.failureText)
         return
       }
       root.close()
@@ -399,6 +420,20 @@ Item {
               border.color: Qt.rgba(1, 1, 1, 0.45)
             }
           }
+        }
+
+        // The reason a snooze was refused, above the buttons: the window stays
+        // open exactly because the timer is still armed.
+        Text {
+          width: parent.width
+          visible: root.actionFailed && root.failureText.length > 0
+          text: root.failureText
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          horizontalAlignment: Text.AlignHCenter
         }
 
         // actions: cancel is a filled key, snooze a quiet pill — the same two

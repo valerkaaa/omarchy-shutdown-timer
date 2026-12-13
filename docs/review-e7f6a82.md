@@ -12,7 +12,9 @@ Two rounds of findings, all reproduced and closed:
 5. the state **directory could be moved** between the last check and the write,
    so the consumed state landed in the replacement (redteam, on `eb150ef`);
 6. **`uninstall` printed "timer disarmed" without confirming it** (maintainer,
-   comment 7656256167, on `eb150ef`).
+   comment 7656256167, on `eb150ef`);
+7. **the overlay closed on a snooze the daemon could refuse** (maintainer,
+   19:21, on `333c1cf`).
 
 Findings 1 and 2 are shipped in **3.0.18** (`1ff3dd3` + `e7f6a82`); finding 3 in
 **3.0.19** (`8d11dca`); finding 4 in **3.0.20** — 3.0.19 attacked it with a file
@@ -145,7 +147,35 @@ read-only state directory, a second uninstall holding the lock, and a clean run
 3.0.20 (`rc=1` with empty stderr, a raw `mktemp` error, and a second call that
 printed the success line and rewrote the state).
 
-## 7. Deliberately not changed
+## 7. The overlay closed on an unconfirmed snooze (3.0.22)
+
+**Broken (3.0.21).** The overlay ran `control.sh send snooze:N`, which exits 0
+as soon as the command is queued, and closed the window on that exit code. The
+daemon can refuse a snooze — the limit is reached, or the state write cannot
+land — so the Cancel button disappeared while the timer stayed armed.
+
+**What was already honest.** `control.sh snooze N` itself returned non-zero on a
+refusal, but by guessing: a fixed 0.4 s sleep and a comparison of `targetTime`.
+That is a race, not an answer, and the overlay never called it.
+
+**Fix.** `control.sh snooze` gives the request an id and waits for the daemon's
+answer by that id; the daemon answers `ok` only after the new deadline is on
+disk (the reply is sent by `apply_pending_request` after the commit, not when
+the command was queued) and `refused limit` / `refused no-timer` /
+`refused minutes` on every refusal; no answer is a failure. The overlay runs
+that subcommand, keeps the window on a non-zero exit, shows the CLI's reason
+above the buttons and leaves Cancel live.
+
+**Not changed:** `send` stays queue-only — `cancel` uses it, and the daemon
+closes the overlay itself once the cancel is committed.
+
+`tests/test_snooze_honest.sh` (15 checks): limit reached, a state write that
+cannot land (a directory where `write_state` wants its temp file), the accepted
+case, and the overlay's code path. Red on `333c1cf` (3 checks: the reason is a
+guess, the uncommitted case reports the limit, the overlay still uses `send`),
+green here.
+
+## 8. Deliberately not changed
 
 - **`generation` in `state.json`.** Two re-arms with the same status, action and
   deadline are indistinguishable, but firing either performs the same action at
