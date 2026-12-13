@@ -49,6 +49,71 @@ else
   bad "the overlay's controlPath is '$computed', want '$CTL' (a relative path makes the live shell exit 127)"
 fi
 
+# ---- the same expression on a path with a space and non-ASCII --------------
+# Qt.resolvedUrl() returns a URL, and the worry was that a plugin directory with
+# a space or non-ASCII characters would come back percent-encoded, so the path
+# after stripping the prefix would not exist. Measured on this machine (Qt
+# 6.12.1, qml6): the resolved URL is raw — no %20, no %D0%9C — so the
+# transformation must carry such a path through unchanged, and a real file with
+# that name must come out of it.
+odd_dir="$T_ROOT/Мой каталог"
+mkdir -p "$odd_dir" || t_fail "could not create the odd directory"
+odd_ctl="$odd_dir/control.sh"
+printf '#!/usr/bin/env bash\necho probe\n' > "$odd_ctl"
+odd_computed=$(python3 - "$PLUGIN_DIR/Overlay.qml" "$odd_ctl" <<'PYODD' || true
+import re, sys
+src = open(sys.argv[1]).read()
+anchor = src.find('Qt.resolvedUrl("control.sh")')
+if anchor < 0:
+    sys.exit("no resolvedUrl")
+i = src.index('.replace(/', anchor) + len('.replace(/')
+k = i
+while True:
+    if src[k] == '\\':
+        k += 2
+        continue
+    if src[k] == '/':
+        break
+    k += 1
+pattern = src[i:k].replace('\\/', '/')
+url = "file://" + sys.argv[2]
+plugin_dir = re.compile(pattern).sub("", url)
+plugin_dir = re.sub(r'/control\.sh$', '', plugin_dir)
+print(plugin_dir + "/control.sh")
+PYODD
+)
+if [[ "$odd_computed" == "$odd_ctl" && -f "$odd_computed" ]]; then
+  ok "a path with a space and non-ASCII characters survives the expression unchanged"
+else
+  bad "the expression mangled a path with a space/non-ASCII: '$odd_computed' (want '$odd_ctl')"
+fi
+
+# ---- and the engine itself does not percent-encode it ----------------------
+if command -v qml6 >/dev/null 2>&1; then
+  probe_dir="$T_ROOT/url probe"
+  mkdir -p "$probe_dir"
+  cat > "$probe_dir/probe.qml" <<'QML'
+import QtQuick
+Item {
+  width: 1; height: 1
+  Component.onCompleted: {
+    var u = String(Qt.resolvedUrl("control.sh"))
+    Qt.exit(10 + (u.indexOf("%") >= 0 ? 1 : 0) + (u.indexOf(" ") >= 0 ? 2 : 0))
+  }
+}
+QML
+  QT_QPA_PLATFORM=offscreen timeout 20 qml6 "$probe_dir/probe.qml" >/dev/null 2>&1
+  code=$?
+  case "$code" in
+    12) ok "Qt.resolvedUrl keeps the path raw (exit 12: a space, no percent-encoding)" ;;
+    10) ok "Qt.resolvedUrl keeps the path raw (exit 10: no percent-encoding)" ;;
+    11|13) bad "Qt.resolvedUrl now percent-encodes the path (exit $code) — controlPath must decode it before use" ;;
+    *) echo "  note   the qml6 probe did not run (exit $code) — skipped" ;;
+  esac
+else
+  echo "  note   qml6 is not installed — the engine measurement was skipped"
+fi
+
 # ---- and running it from /home/honor does not die with 127 -----------------
 mkdir -p "$T_STATE"
 printf '%s\n' '{"overlaySeconds":5,"waitForProcesses":"","webhookUrl":"","snoozeLimit":3,"snoozeMins":5}' > "$T_STATE/settings.json"
